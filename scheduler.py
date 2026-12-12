@@ -543,17 +543,37 @@ def _format_snapshot(data: dict) -> str:
         total = len(data["pods"])
         lines.append(f"\n=== PODS === all {total} pods healthy")
 
-    # Pods with a lot of lifetime restarts whose last exit was clean. Not a fault
-    # (a rolling restart looks exactly like this), but worth stating so a genuinely
-    # flappy workload is still visible.
-    churny = [
-        p for p in data["pods"]
-        if p.get("restarts", 0) >= POD_RESTART_NOTABLE
-        and p not in data["unhealthy_pods"]
-    ]
+    churny = []
+    historical_failures = []
+    for p in data["pods"]:
+        if p.get("restarts", 0) < POD_RESTART_NOTABLE or p in data["unhealthy_pods"]:
+            continue
+        reason = p.get("last_termination")
+        exit_code = p.get("last_exit_code")
+        if reason in FAILURE_TERMINATION_REASONS or (
+            reason and reason != "Completed" and exit_code not in (None, 0)
+        ):
+            historical_failures.append(p)
+        else:
+            churny.append(p)
+
+    if historical_failures:
+        lines.append(
+            "\n=== HIGH RESTART COUNTS (last termination failed, not currently flagged as unhealthy) ==="
+        )
+        for p in sorted(historical_failures, key=lambda x: -x["restarts"])[:10]:
+            exit_code = p.get("last_exit_code")
+            ago = p.get("last_termination_min_ago")
+            exit_detail = f" (exit {exit_code})" if exit_code is not None else ""
+            when = f" {ago}m ago" if ago is not None else ""
+            lines.append(
+                f"  {p['namespace']}/{p['name']}  restarts={p['restarts']}"
+                f"  last={p['last_termination']}{exit_detail}{when}"
+            )
+
     if churny:
         lines.append(
-            f"\n=== HIGH RESTART COUNTS (clean exits, not currently failing) ==="
+            "\n=== HIGH RESTART COUNTS (clean exits, not currently failing) ==="
         )
         for p in sorted(churny, key=lambda x: -x["restarts"])[:10]:
             last = p.get("last_termination") or "unknown"

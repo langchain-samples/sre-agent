@@ -171,13 +171,42 @@ def pod_row(name="api-1", restarts=0, status="Running", last=None, ago=None):
 
 
 def test_high_restart_pods_render_as_context_not_as_unhealthy():
-    rows = [pod_row(f"api-{i}", restarts=POD_RESTART_NOTABLE + i,
-                    last="Completed", ago=150) for i in range(3)]
+    rows = [
+        pod_row("clean", restarts=POD_RESTART_NOTABLE, last="Completed", ago=150),
+        pod_row("missing", restarts=POD_RESTART_NOTABLE),
+        pod_row("oom", restarts=POD_RESTART_NOTABLE, last="OOMKilled", ago=90),
+        pod_row("odd", restarts=POD_RESTART_NOTABLE, last="Unknown"),
+        pod_row("error", restarts=POD_RESTART_NOTABLE, last="Error"),
+    ]
+    rows[2]["last_exit_code"] = 137
+    rows[3]["last_exit_code"] = 1
+    rows[4]["last_exit_code"] = None
+
     out = _format_snapshot(base_data(pods=rows))
-    assert "=== PODS === all 3 pods healthy" in out
-    assert "HIGH RESTART COUNTS (clean exits, not currently failing)" in out
-    assert "Completed" in out
+    assert "=== PODS === all 5 pods healthy" in out
     assert "UNHEALTHY PODS" not in out
+    clean = out.split("=== HIGH RESTART COUNTS (clean exits, not currently failing) ===\n")[1]
+    clean = clean.split("\n\n", 1)[0]
+    failed = out.split(
+        "=== HIGH RESTART COUNTS (last termination failed, not currently flagged as unhealthy) ===\n"
+    )[1].split("\n\n", 1)[0]
+    assert "langsmith/clean" in clean
+    assert "langsmith/missing" in clean
+    assert "langsmith/oom" not in clean
+    assert "langsmith/clean" not in failed
+    assert "langsmith/missing" not in failed
+    assert f"langsmith/oom  restarts={POD_RESTART_NOTABLE}  last=OOMKilled (exit 137) 90m ago" in failed
+    assert f"langsmith/odd  restarts={POD_RESTART_NOTABLE}  last=Unknown (exit 1)" in failed.splitlines()[1]
+    assert failed.splitlines()[2].endswith("last=Error")
+
+
+@pytest.mark.parametrize("last", ["Completed", "OOMKilled"])
+def test_high_restart_blocks_show_the_ten_highest_counts(last):
+    rows = [pod_row(f"api-{i:02}", restarts=POD_RESTART_NOTABLE + i, last=last)
+            for i in range(12)]
+    out = _format_snapshot(base_data(pods=rows))
+    names = [line.split()[0] for line in out.splitlines() if line.startswith("  langsmith/")]
+    assert names == [f"langsmith/api-{i:02}" for i in range(11, 1, -1)]
 
 
 def test_unhealthy_pod_line_states_the_cause():
