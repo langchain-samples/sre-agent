@@ -1,0 +1,55 @@
+# Two workloads for the demo: one that crashes, one healthy one to scale.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo-shop
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  namespace: demo-shop
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: checkout}
+  template:
+    metadata:
+      labels: {app: checkout}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 1
+      containers:
+      - name: checkout
+        image: docker.io/library/python:3.12-alpine
+        command:
+        - python
+        - -c
+        - |
+          import os, sys
+          print("INFO starting checkout service", flush=True)
+          if not os.getenv("APP_CONFIG"):
+              print("ERROR required env APP_CONFIG not set", flush=True)
+              sys.exit(42)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: demo-shop
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: web}
+  template:
+    metadata:
+      labels: {app: web}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 1
+      containers:
+      - name: web
+        image: docker.io/library/python:3.12-alpine
+        command: [python, -c, "import time; time.sleep(86400)"]
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}

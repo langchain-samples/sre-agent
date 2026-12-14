@@ -12,6 +12,7 @@ build/
 venv/
 
 # Never commit secrets
+.demo/
 k8s/secret.yaml
 endpoints.json
 *.pem

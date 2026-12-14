@@ -1,0 +1,5 @@
+# Demo policy: demo-shop is a dev namespace, so one approval is enough.
+namespaces:
+  demo-shop: dev
+approvals: {prod: 2, staging: 1, dev: 1}
+max_replicas_delta: 2

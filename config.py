@@ -50,14 +50,17 @@ CORS_ALLOW_ORIGINS = [
 # ---------------------------------------------------------------------------
 # Cost / runaway-loop safety limits
 # ---------------------------------------------------------------------------
-# A langgraph "super-step" cap. This is the hard backstop that guarantees the
-# graph cannot loop forever (e.g. the agent grep/read_file-ing files in a
-# cycle). Applied to every agent.invoke via make_agent_config().
-RECURSION_LIMIT = int(os.getenv("AGENT_RECURSION_LIMIT", "60"))
-
 # Max model (LLM) calls. run_limit = per single invocation; thread_limit =
 # cumulative across a conversation thread. Backstop against runaway token spend.
 MODEL_CALL_RUN_LIMIT = int(os.getenv("MODEL_CALL_RUN_LIMIT", "40"))
+
+# A langgraph "super-step" cap: the hard backstop that guarantees the graph
+# cannot loop forever. Applied to every agent.invoke via make_agent_config().
+# Each model turn spends about ten super-steps (the model, the tools, and one
+# step per middleware hook), so the cap scales with the model-call budget.
+# A fixed 60 stopped ordinary six-tool investigations with an error before the
+# model-call limit could end them gracefully.
+RECURSION_LIMIT = int(os.getenv("AGENT_RECURSION_LIMIT", str(MODEL_CALL_RUN_LIMIT * 12)))
 MODEL_CALL_THREAD_LIMIT = int(os.getenv("MODEL_CALL_THREAD_LIMIT", "120"))
 
 # Max total tool calls in a single run, and a tighter cap on the read-heavy
