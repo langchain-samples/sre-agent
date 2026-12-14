@@ -89,7 +89,6 @@ class Session:
     slack_thread_ts: Optional[str] = None  # thread to reply in
     pending_hitl_actor: Optional[str] = None      # set on click, cleared on finalize
     pending_hitl_approved: Optional[bool] = None  # set on click, cleared on finalize
-    auto_authorized: bool = False  # ephemeral; only set by authenticated Slack entrypoints
     last_run_id: Optional[str] = None  # ephemeral; the run that raised the pending interrupt
     event_queue: asyncio.Queue = field(default_factory=asyncio.Queue)
 
@@ -454,15 +453,7 @@ def _offer_rollback(session, metadata):
     return bool(rollback_session.slack_message_ts)
 
 
-async def _verify_after(session, name, args, plan, automatic, succeeded, action_id):
-    if automatic:
-        action = {"id": action_id, "name": name, "args": args, "plan": plan}
-        await asyncio.to_thread(_audit, session, "auto", "automation", "system:autonomy", actions=[action])
-        if _notifier and _notifier.enabled:
-            await asyncio.to_thread(_notifier.send_write_outcome, f"Automatic change {'applied' if succeeded else 'failed'}: {name}",
-                                    channel=session.slack_channel, thread_ts=session.slack_thread_ts)
-        if succeeded:
-            await asyncio.to_thread(_offer_rollback, session, plan)
+async def _verify_after(session, name, args, plan, succeeded, action_id):
     if succeeded and plan["workload"] and plan["baseline"]:
         baseline = verification.Snapshot(**plan["baseline"])
         ok, reason = await verification.watch(*plan["workload"], baseline, finding=plan["finding"],
@@ -471,7 +462,7 @@ async def _verify_after(session, name, args, plan, automatic, succeeded, action_
         ok, reason = False, ("no deterministic verification probe for this operation" if succeeded else
                              "write failed or did not complete")
     await asyncio.to_thread(_db.record_verification, action_id=action_id, finding=plan["finding"],
-                            tool=name, args=args, automatic=automatic, verified=ok)
+                            tool=name, args=args, automatic=False, verified=ok)
     if ok and plan["finding"]:
         for callback in verification.on_verified:
             try:
@@ -485,18 +476,18 @@ async def _verify_after(session, name, args, plan, automatic, succeeded, action_
         await asyncio.to_thread(_notifier.send_write_outcome,
                                 f"{name}: {'verified' if ok else 'not verified'} — {reason}.{manual_plan}",
                                 channel=session.slack_channel, thread_ts=session.slack_thread_ts)
-        if not ok and succeeded and not automatic:
+        if not ok and succeeded:
             await asyncio.to_thread(_offer_rollback, session, plan)
 
 
-def _schedule_verification(session, name, args, plan, automatic, succeeded, action_id):
+def _schedule_verification(session, name, args, plan, succeeded, action_id):
     if not session or not _main_loop or not _db:
         return
 
     source = replace(session, slack_thread_ts=session.slack_thread_ts or session.slack_message_ts)
 
     def launch():
-        job = asyncio.create_task(_verify_after(source, name, args, plan, automatic, succeeded, action_id))
+        job = asyncio.create_task(_verify_after(source, name, args, plan, succeeded, action_id))
         _verify_tasks.add(job)
 
         def finished(task):
@@ -813,7 +804,6 @@ def _start_slack_bolt(main_loop: asyncio.AbstractEventLoop):
                 session.slack_thread_ts = thread_ts
                 _save(session)
 
-            session.auto_authorized = event.get("user") in SLACK_APPROVER_IDS
             log.info("Slack mention from %s: %s", event.get("user"), text[:80])
             # Submit to executor so this handler returns immediately (prevents Slack retries).
             # Health-check/audit requests use the bounded single-model path so they can
@@ -1032,9 +1022,7 @@ async def lifespan(app: FastAPI):
     # 2. Slack notifier
     from slack_notifier import make_notifier
     _notifier = make_notifier()
-    governance.configure(db=_db, on_executed=_schedule_verification,
-                         auto_enabled=bool(_db.available and _notifier.enabled and SLACK_APPROVER_IDS
-                                           and os.getenv("SLACK_APP_TOKEN")))
+    governance.configure(db=_db, on_executed=_schedule_verification)
 
     # 3. Slack tool
     from tools.slack import make_slack_notification_tool

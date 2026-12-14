@@ -243,7 +243,7 @@ def test_verification_requires_ready_owner_and_original_signal(monkeypatch):
 
 
 def test_earned_autonomy_requires_exact_verified_threshold_and_tier(apps, monkeypatch):
-    monkeypatch.setenv("AUTONOMY_MODE", "auto")
+    monkeypatch.setenv("AUTONOMY_MODE", "suggest")
     changes = gov.prepare(SCALE, ARGS)["changes"]
     finding = {"fingerprint": "test/deployment/web:notready"}
     db = Mock(available=True)
@@ -300,27 +300,27 @@ def test_staged_edit_executes_only_freshly_reviewed_arguments(apps):
     assert apps.replicas == 2
 
 
-def test_automatic_graph_run_uses_claim_and_calls_watch_hook(apps, monkeypatch, tmp_path):
+def test_unattended_autonomy_is_rejected(monkeypatch):
+    monkeypatch.setenv("AUTONOMY_MODE", "auto")
+    with pytest.raises(ValueError, match="off or suggest"):
+        autonomy.mode()
+
+
+def test_eligible_suggestion_still_interrupts_and_never_executes(apps, monkeypatch, tmp_path):
     policy = tmp_path / "policy.yaml"
     policy.write_text("namespaces: {test: dev}\nauto_tiers: [dev]\n")
     monkeypatch.setenv("POLICY_PATH", str(policy))
-    monkeypatch.setenv("AUTONOMY_MODE", "auto")
+    monkeypatch.setenv("AUTONOMY_MODE", "suggest")
     db = Mock(available=True)
     db.verification_findings.return_value = [{"fingerprint": "test/deployment/web:notready", "first_seen": "now", "reason": "NotReady"}]
     db.autonomy_confirmations.return_value = 3
-    db.claim_autonomy.return_value = True
-    callback = Mock()
     monkeypatch.setattr(gov, "_db", db)
-    monkeypatch.setattr(gov, "_auto_enabled", True)
-    monkeypatch.setattr(gov, "_on_executed", callback)
-    with gov.execution_scope(SimpleNamespace(auto_authorized=True)):
-        result = _graph(ARGS).invoke({"messages": [{"role": "user", "content": "scale web"}]},
-                                     config={"configurable": {"thread_id": "auto"}})
-    assert not result.get("__interrupt__")
-    assert apps.calls == ["All", "All", None]
-    db.claim_autonomy.assert_called_once()
-    callback.assert_called_once()
-    assert callback.call_args.args[-3:-1] == (True, True)
+    result = _graph(ARGS).invoke({"messages": [{"role": "user", "content": "scale web"}]},
+                                 config={"configurable": {"thread_id": "suggest"}})
+    [action] = api._extract_action_requests(result["__interrupt__"])
+    assert action["plan"]["suggest"]
+    # Only the server-side dry-run preview reached Kubernetes.
+    assert apps.calls == ["All"] and apps.replicas == 1
 
 
 @pytest.mark.parametrize("name", ["declare_incident", "incident_page", "incident_timeline"])
@@ -341,7 +341,7 @@ def test_explicit_non_kubernetes_write_interrupts_and_reject_never_executes(name
     config = {"configurable": {"thread_id": "plain"}}
     result = graph.invoke({"messages": [{"role": "user", "content": "test"}]}, config=config)
     [action] = api._extract_action_requests(result["__interrupt__"])
-    assert action["plan"]["plain"] and not action["plan"]["auto"]
+    assert action["plan"]["plain"]
     assert result["__interrupt__"][0].value["review_configs"][0]["allowed_decisions"] == ["approve", "reject"]
     graph.invoke(Command(resume={"decisions": [{"type": "reject"}]}), config=config)
     execution.assert_not_called()

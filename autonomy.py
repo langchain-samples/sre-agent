@@ -1,4 +1,4 @@
-"""Earned autonomy gates; scheduler/model suggestions carry no authority."""
+"""Earned-autonomy suggestions; they never skip human approval."""
 from __future__ import annotations
 
 import hashlib
@@ -11,8 +11,10 @@ LOW_RISK = {"kubectl_scale_deployment", "kubectl_rollout_restart"}
 
 def mode() -> str:
     value = os.getenv("AUTONOMY_MODE", "off").lower()
-    if value not in {"off", "suggest", "auto"}:
-        raise ValueError("AUTONOMY_MODE must be off, suggest, or auto")
+    if value not in {"off", "suggest"}:
+        # Unattended remediation is intentionally unsupported: every material
+        # change needs an explicit human approval.
+        raise ValueError("AUTONOMY_MODE must be off or suggest")
     return value
 
 

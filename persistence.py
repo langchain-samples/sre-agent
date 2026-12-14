@@ -221,9 +221,6 @@ class NullDatabase:
     def autonomy_confirmations(self, fingerprint, fix_signature):
         return 0
 
-    def claim_autonomy(self, fingerprint, episode_started, fix_signature, minimum):
-        return False
-
     def sre_metrics(self, interval_minutes):
         return {}
 
@@ -691,30 +688,6 @@ class PostgresDatabase:
                   )
             """, (fingerprint, fix_signature, fingerprint, fingerprint)).fetchone()["n"]
 
-    def claim_autonomy(self, fingerprint, episode_started, fix_signature, minimum):
-        with self._pool.connection() as conn:
-            # Serialize claims with episode transitions and refuse stale evidence.
-            finding = conn.execute("""
-                SELECT 1 FROM finding_state WHERE fingerprint = %s AND first_seen = %s AND resolved_at IS NULL FOR UPDATE
-            """, (fingerprint, episode_started)).fetchone()
-            if not finding:
-                return False
-            row = conn.execute("""
-                INSERT INTO autonomy_claims(fingerprint, episode_started)
-                SELECT %s, %s WHERE
-                    (SELECT count(DISTINCT episode_started) FROM verification_outcomes
-                      WHERE fingerprint = %s AND fix_signature = %s AND verified AND NOT automatic) >= %s
-                    AND NOT EXISTS (SELECT 1 FROM autonomy_disabled WHERE fingerprint = %s)
-                    AND NOT EXISTS (
-                        SELECT 1 FROM autonomy_claims c WHERE c.fingerprint = %s AND NOT EXISTS (
-                            SELECT 1 FROM verification_outcomes v WHERE v.fingerprint = c.fingerprint
-                              AND v.episode_started = c.episode_started AND v.automatic
-                        )
-                    )
-                ON CONFLICT DO NOTHING RETURNING fingerprint
-            """, (fingerprint, episode_started, fingerprint, fix_signature, minimum, fingerprint, fingerprint)).fetchone()
-            return row is not None
-
     def sre_metrics(self, interval_minutes):
         with self._pool.connection() as conn:
             return conn.execute("""
@@ -725,11 +698,10 @@ class PostgresDatabase:
                 ), verification AS (
                     SELECT avg(verified::int) AS verification_success_rate FROM verification_outcomes
                 ), episodes AS (
-                    SELECT f.*, v.first_fix, COALESCE(v.auto_resolved, false) AS auto_resolved,
-                           a.approved_at
+                    SELECT f.*, v.first_fix, a.approved_at
                     FROM finding_state f
                     LEFT JOIN LATERAL (
-                        SELECT min(ts) AS first_fix, bool_or(verified AND automatic) AS auto_resolved
+                        SELECT min(ts) AS first_fix
                         FROM verification_outcomes WHERE fingerprint = f.fingerprint AND episode_started = f.first_seen
                     ) v ON true
                     LEFT JOIN LATERAL (
@@ -741,7 +713,6 @@ class PostgresDatabase:
                 ), findings AS (
                     SELECT avg(extract(epoch FROM (LEAST(first_acked_at, approved_at) - first_seen))) AS mtta_seconds,
                            avg(extract(epoch FROM (resolved_at - first_seen))) AS mttr_seconds,
-                           avg(auto_resolved::int) FILTER (WHERE resolved_at IS NOT NULL) AS auto_resolve_rate,
                            avg((acked_as_noise OR (resolved_at IS NOT NULL
                                 AND resolved_at <= first_seen + make_interval(mins => %s)
                                 AND first_fix IS NULL AND approved_at IS NULL))::int) AS false_positive_rate

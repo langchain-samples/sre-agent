@@ -43,12 +43,11 @@ _grants = ContextVar("governance_grants", default=())
 _session = ContextVar("governance_session", default=None)
 _db = None
 _on_executed = None
-_auto_enabled = False
 
 
-def configure(*, db, on_executed, auto_enabled=False):
-    global _db, _on_executed, _auto_enabled
-    _db, _on_executed, _auto_enabled = db, on_executed, auto_enabled
+def configure(*, db, on_executed):
+    global _db, _on_executed
+    _db, _on_executed = db, on_executed
 
 
 @contextmanager
@@ -74,7 +73,7 @@ def _workload(changes):
     return ns, name
 
 
-def prepare(name, args, *, assess_auto=False):
+def prepare(name, args, *, assess_suggestion=False):
     """Return a serializable plan suitable for checkpointing and presentation."""
     policy = load_policy()
     if len(json.dumps(args)) > 64_000:
@@ -94,11 +93,11 @@ def prepare(name, args, *, assess_auto=False):
             finding = verification.match_finding(_db, snap, *workload)
         except Exception as exc:
             log.debug("Could not observe pre-write deployment (%s)", type(exc).__name__)
-    eligible = bool(assess_auto and _auto_enabled and getattr(_session.get(), "auto_authorized", False) and autonomy.eligible(_db, verdict, name, args, finding, changes))
+    # A suggestion is shown on the approval card. It never skips the approval.
+    suggest = bool(assess_suggestion and autonomy.eligible(_db, verdict, name, args, finding, changes))
     return {
         "signature": autonomy.signature(name, args), "approvals": verdict.approvals,
-        "tiers": list(verdict.tiers), "auto": eligible and autonomy.mode() == "auto",
-        "suggest": eligible and autonomy.mode() == "suggest", "changes": changes,
+        "tiers": list(verdict.tiers), "suggest": suggest, "changes": changes,
         "baseline": baseline, "finding": finding, "workload": list(workload) if workload else None,
     }
 
@@ -110,7 +109,7 @@ def _plain_plan(name, args, description):
     # freeze applies; namespace-specific freezes apply only to Kubernetes.
     if any(not w.namespaces and w.parse(w.start) <= now < w.parse(w.end) for w in policy.freezes):
         raise PolicyDenied("a global freeze applies to non-Kubernetes writes")
-    return {"signature": autonomy.signature(name, args), "approvals": 1, "auto": False,
+    return {"signature": autonomy.signature(name, args), "approvals": 1,
             "plain": True, "description": description, "changes": [], "tiers": []}
 
 
@@ -125,7 +124,7 @@ def _try_plain_plan(name, args, description):
 
 def _try_plan(name, args):
     try:
-        return {**prepare(name, args, assess_auto=True), "review_key": uuid.uuid4().hex}
+        return {**prepare(name, args, assess_suggestion=True), "review_key": uuid.uuid4().hex}
     except PolicyDenied as exc:
         return {"denied": str(exc)}
     except Exception as exc:
@@ -143,12 +142,8 @@ def _describe(tool_call, state, runtime):
     return json.dumps(state["governance_plans"][tool_call["id"]], separators=(",", ":"))
 
 
-def _needs_review(request):
-    return not request.state["governance_plans"][request.tool_call["id"]]["auto"]
-
-
 INTERRUPT_ON: dict[str, InterruptOnConfig] = {
-    name: {"allowed_decisions": ["approve", "edit", "reject"], "description": _describe, "when": _needs_review}
+    name: {"allowed_decisions": ["approve", "edit", "reject"], "description": _describe}
     for name in WRITE_TOOLS
 }
 
@@ -161,25 +156,19 @@ def _fingerprints(plan):
     return [(c["target"], c["before_hash"], c["after_hash"], c.get("deployment_owner")) for c in plan["changes"]]
 
 
-def execute_approved(name, args, approved, start, *, automatic=False, action_id="", call_id=""):
+def execute_approved(name, args, approved, start, *, action_id="", call_id=""):
     """Apply exactly the approved proposal, with fresh policy/preview and CAS."""
     if not approved or approved["signature"] != autonomy.signature(name, args):
         raise PolicyDenied("no exact proposal was authorized by the approval service")
-    fresh = prepare(name, args, assess_auto=automatic)
+    fresh = prepare(name, args)
     if (_fingerprints(approved) != _fingerprints(fresh) or fresh["approvals"] > approved["approvals"]
             or fresh["tiers"] != approved["tiers"]):
         raise PolicyDenied("live state or approval requirements changed; ask for a new proposal")
-    if automatic:
-        finding = fresh["finding"]
-        if not fresh["auto"] or fresh["finding"] != approved["finding"] or not _db.claim_autonomy(
-            finding["fingerprint"], finding["first_seen"], fresh["signature"], autonomy.minimum_confirmations(),
-        ):
-            raise PolicyDenied("earned autonomy no longer applies or was already used for this episode")
     result, complete = writes.run_guarded(start, fresh["changes"])
     if _on_executed:
         try:
             _on_executed(
-                _session.get(), name, args, fresh, automatic,
+                _session.get(), name, args, fresh,
                 complete and (writes.mutation_succeeded(result) if isinstance(result, str) else (
                     isinstance(result, ToolMessage) and result.status != "error" and writes.mutation_succeeded(result.content)
                 )), action_id or call_id,
@@ -203,7 +192,7 @@ class ApprovalPolicyMiddleware(HumanInTheLoopMiddleware):
             raise ValueError("Plain HITL cannot bypass the Kubernetes policy and preview")
         self._gated = WRITE_TOOLS | self._plain.keys() | frozenset(getattr(tool, "name", tool) for tool in gated_tools)
         self._nonwrites = _SAFE_TOOL_NAMES | frozenset(getattr(tool, "name", tool) for tool in allowed_nonwrites)
-        default = {"allowed_decisions": ["approve", "edit", "reject"], "description": _describe, "when": _needs_review}
+        default = {"allowed_decisions": ["approve", "edit", "reject"], "description": _describe}
         super().__init__(interrupt_on={name: (
             {**default, "allowed_decisions": ["approve", "reject"]} if name in self._plain
             else INTERRUPT_ON.get(name, default)
@@ -255,7 +244,6 @@ class ApprovalPolicyMiddleware(HumanInTheLoopMiddleware):
             if not self._requires_gate(name):
                 return handler(effective)
             plan = effective.state.get("governance_plans", {}).get(call["id"], {})
-            automatic = plan.get("auto", False)
             review_key = plan.get("review_key")
             grant = next((g for g in _grants.get() if review_key and g.get("review_key") == review_key
                           and g["name"] == name and g["args"] == call["args"]), None)
@@ -265,8 +253,8 @@ class ApprovalPolicyMiddleware(HumanInTheLoopMiddleware):
                     if not grant or (grant.get("plan") or {}).get("signature") != fresh["signature"]:
                         return _tool_error(call, "no exact proposal was authorized by the approval service")
                     return handler(effective)
-                return execute_approved(name, call["args"], plan if automatic else (grant or {}).get("plan"),
-                                        lambda: handler(effective), automatic=automatic,
+                return execute_approved(name, call["args"], (grant or {}).get("plan"),
+                                        lambda: handler(effective),
                                         action_id=(grant or {}).get("id", ""), call_id=call["id"])
             except PolicyDenied as exc:
                 return _tool_error(call, str(exc))

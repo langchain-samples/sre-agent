@@ -325,7 +325,7 @@ def test_governance_quorum_is_distinct_durable_and_revision_scoped(db):
     assert db.load_session(sid)["status"] == "running"
 
 
-def test_verified_episode_counts_claim_once_and_failure_disables(db):
+def test_verified_episodes_count_only_exact_fixes(db):
     from autonomy import signature
 
     f = finding()
@@ -340,11 +340,8 @@ def test_verified_episode_counts_claim_once_and_failure_disables(db):
     assert db.autonomy_confirmations(fp, key) == 3
     assert db.autonomy_confirmations(fp, signature(tool, {**args, "replicas": 4})) == 0
     assert db.find_known_fixes(fp)[0]["times_verified"] == 3
-    assert db.claim_autonomy(fp, NOW, key, 3)
-    assert not db.claim_autonomy(fp, NOW, key, 3)
-    db.record_verification(action_id="auto", finding={"fingerprint": fp, "first_seen": NOW},
-                           tool=tool, args=args, automatic=True, verified=False)
-    assert db.autonomy_confirmations(fp, key) == 0
+    db.record_verification(action_id="failed", finding={"fingerprint": fp, "first_seen": NOW},
+                           tool=tool, args=args, automatic=False, verified=False)
     assert db.find_known_fixes(fp)[0]["verified"] is False
     assert db.sre_metrics(60)["verification_success_rate"] == 0.75
 

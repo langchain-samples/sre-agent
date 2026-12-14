@@ -4,6 +4,8 @@ namespaces:
   shop-dev: dev
   shared-infrastructure: protected
 approvals: {prod: 2, staging: 1, dev: 1}
+# Tiers where a repeatedly verified fix is labelled as a suggestion on the
+# approval card (AUTONOMY_MODE=suggest). It never skips the approval.
 auto_tiers: [dev]
 protected: [observability]
 max_replicas_delta: 2
