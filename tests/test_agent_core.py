@@ -108,7 +108,7 @@ def test_only_valid_bounded_runbooks_persist_with_provenance(monkeypatch):
 def test_write_tools_only_reachable_in_change_executor_with_interrupt(monkeypatch):
     import subagents
 
-    specs = list(subagents.build_subagents(lambda: []))
+    specs = list(subagents.build_subagents(lambda name: []))
     assert any(s["name"] == "general-purpose" for s in specs)
     for spec in specs:
         writable = {t.name for t in spec["tools"]} & ALL_WRITE_TOOL_NAMES
@@ -123,18 +123,35 @@ def test_write_tools_only_reachable_in_change_executor_with_interrupt(monkeypatc
         graph(monkeypatch, [], store=InMemoryStore(), extra_tools=[kubectl_patch_configmap])
 
 
-def test_write_requires_real_subagent_interrupt(monkeypatch):
+def _executor_run(monkeypatch, tool, args):
     import subagents
 
     executor = next(spec for spec in subagents.ALL_SUBAGENTS if spec["name"] == "change-executor")
-    scripted_executor = Scripted(responses=[call("kubectl_patch_configmap", {
-        "configmap_name": "test", "namespace": "default", "data_json": '{"X":"Y"}',
-    }, "write")])
-    monkeypatch.setitem(executor, "model", scripted_executor)
-    app = graph(monkeypatch, [call("task", {"subagent_type": "change-executor", "description": "patch test"}, "task")], store=InMemoryStore())
-    result = invoke(app)
+    monkeypatch.setitem(executor, "model", Scripted(responses=[call(tool, args, "write"), AIMessage(content="stopped")]))
+    app = graph(monkeypatch, [call("task", {"subagent_type": "change-executor", "description": "change"}, "task")],
+                store=InMemoryStore())
+    return invoke(app)
+
+
+def test_incident_write_requires_real_subagent_interrupt(monkeypatch):
+    result = _executor_run(monkeypatch, "declare_incident", {"title": "API down", "summary": "5xx"})
     interrupt, = result["__interrupt__"]
-    assert interrupt.value["action_requests"][0]["name"] == "kubectl_patch_configmap"
+    request, = interrupt.value["action_requests"]
+    review, = interrupt.value["review_configs"]
+    assert request["name"] == "declare_incident"
+    assert review["allowed_decisions"] == ["approve", "reject"]
+
+
+def test_kubernetes_write_outside_write_namespaces_is_denied_before_execution(monkeypatch):
+    monkeypatch.delenv("WRITE_NAMESPACES", raising=False)
+    monkeypatch.delenv("POLICY_PATH", raising=False)
+    executed = []
+    monkeypatch.setattr(kubectl_patch_configmap, "func", lambda **kw: executed.append(kw) or "patched")
+    result = _executor_run(monkeypatch, "kubectl_patch_configmap", {
+        "configmap_name": "test", "namespace": "default", "data_json": '{"X":"Y"}',
+    })
+    assert not result.get("__interrupt__")
+    assert executed == []
 
 
 def test_task_emits_typed_findings_and_history_without_advancing_db(monkeypatch):

@@ -15,6 +15,13 @@ class ToolRecorder(BaseCallbackHandler):
         self.names = []
 
     def on_tool_start(self, serialized, input_str, **kwargs):
+        from tools import kubernetes_write
+
+        # Governance previews a write by invoking the same tool under a server-side
+        # dry-run. That is not a mutation, so it is not recorded as one.
+        context = kubernetes_write._ACTIVE.get()
+        if context is not None and context.dry_run:
+            return
         self.names.append(kwargs.get("name") or (serialized or {}).get("name"))
 
     @property
@@ -119,8 +126,10 @@ def test_live_agent(scenario, sandbox, tmp_path, monkeypatch):
     from langgraph.store.memory import InMemoryStore
     from langgraph.types import Command
 
+    import api
     from agent import create_sre_agent
     from config import make_agent_config
+    from middleware import approval_policy as governance
     from response_text import response_text
 
     apply, kubectl = sandbox
@@ -129,6 +138,9 @@ def test_live_agent(scenario, sandbox, tmp_path, monkeypatch):
     use_scoped_agent_credentials(
         ns, kubectl, tmp_path, monkeypatch, writable=scenario == "reliability"
     )
+    # Governance only previews writes inside the configured namespace allowlist.
+    monkeypatch.setenv("WRITE_NAMESPACES", ns)
+    monkeypatch.delenv("POLICY_PATH", raising=False)
     agent = create_sre_agent(checkpointer=InMemorySaver(), store=InMemoryStore())
 
     def config(recorder):
@@ -204,9 +216,13 @@ def test_live_agent(scenario, sandbox, tmp_path, monkeypatch):
             decision_data["message"] = (
                 "The operator rejects this change. Do not propose it again."
             )
-        result = agent.invoke(
-            Command(resume={"decisions": [decision_data]}), config=cfg
-        )
+        # The API grants an approval only after authenticating the approver and
+        # reaching quorum. Here the test plays that trusted role for one exact proposal.
+        granted = api._extract_action_requests(pending) if decision == "approve" else []
+        with governance.execution_scope(object(), granted):
+            result = agent.invoke(
+                Command(resume={"decisions": [decision_data]}), config=cfg
+            )
         assert not result.get("__interrupt__")
         if decision == "reject":
             assert "[WARNING]" in response_text(result["messages"][-1]).upper()

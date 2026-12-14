@@ -109,6 +109,36 @@ CREATE TABLE IF NOT EXISTS resolution_memory (
     PRIMARY KEY (fingerprint, tool_name)
 );
 CREATE INDEX IF NOT EXISTS resolution_memory_fingerprint_idx ON resolution_memory (fingerprint);
+
+ALTER TABLE hitl_audit ADD COLUMN IF NOT EXISTS governance jsonb;
+ALTER TABLE finding_state ADD COLUMN IF NOT EXISTS first_acked_at timestamptz;
+ALTER TABLE finding_state ADD COLUMN IF NOT EXISTS acked_as_noise boolean NOT NULL DEFAULT false;
+ALTER TABLE resolution_memory ADD COLUMN IF NOT EXISTS verified boolean;
+ALTER TABLE resolution_memory ADD COLUMN IF NOT EXISTS times_verified integer NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS pending_action_approvals (
+    action_id text NOT NULL,
+    identity text NOT NULL,
+    ts timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (action_id, identity)
+);
+CREATE TABLE IF NOT EXISTS verification_outcomes (
+    action_id text PRIMARY KEY,
+    fingerprint text,
+    episode_started timestamptz,
+    fix_signature text NOT NULL,
+    automatic boolean NOT NULL,
+    verified boolean NOT NULL,
+    ts timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS autonomy_claims (
+    fingerprint text NOT NULL,
+    episode_started timestamptz NOT NULL,
+    PRIMARY KEY (fingerprint, episode_started)
+);
+CREATE TABLE IF NOT EXISTS autonomy_disabled (fingerprint text PRIMARY KEY);
+CREATE INDEX IF NOT EXISTS verification_fingerprint_idx ON verification_outcomes (fingerprint, fix_signature);
+
 """
 
 # How far back a resolved finding is still remembered. Keeps flap detection
@@ -158,7 +188,7 @@ class NullDatabase:
     def save_report(self, fingerprints: list[str]) -> Optional[str]:
         return None
 
-    def ack_report(self, report_id: str, hours: int) -> int:
+    def ack_report(self, report_id: str, hours: int, *, noise: bool = False) -> int:
         return 0
 
     def next_check_number(self) -> int:
@@ -174,6 +204,25 @@ class NullDatabase:
 
     def find_known_fixes(self, fingerprint: str) -> list[dict]:
         return []
+
+
+    def attach_approval_message(self, session_id, proposal_id, ts):
+        pass
+
+    def review_proposal(self, session_id, proposal_id, identity, *, reject=False, replacement=None):
+        return None
+
+    def verification_findings(self, namespace, name):
+        return []
+
+    def record_verification(self, **kwargs):
+        pass
+
+    def autonomy_confirmations(self, fingerprint, fix_signature):
+        return 0
+
+    def sre_metrics(self, interval_minutes):
+        return {}
 
 
 class PostgresDatabase:
@@ -268,6 +317,7 @@ class PostgresDatabase:
         tool_name: str = "",
         tool_args: Any = None,
         result: str = "",
+        governance: Any = None,
     ) -> None:
         """Append one immutable HITL decision record."""
         from psycopg.types.json import Jsonb
@@ -277,12 +327,12 @@ class PostgresDatabase:
                 """
                 INSERT INTO hitl_audit (
                     session_id, thread_id, actor, actor_id, decision,
-                    source, tool_name, tool_args, result
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    source, tool_name, tool_args, result, governance
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     session_id, thread_id, actor, actor_id, decision,
-                    source, tool_name, Jsonb(tool_args or {}), (result or "")[:4000],
+                    source, tool_name, Jsonb(tool_args or {}), (result or "")[:4000], Jsonb(governance),
                 ),
             )
 
@@ -291,7 +341,7 @@ class PostgresDatabase:
             cur = conn.execute(
                 """
                 SELECT ts, session_id, actor, actor_id, decision, source,
-                       tool_name, tool_args, result
+                       tool_name, tool_args, result, governance
                   FROM hitl_audit
                  ORDER BY ts DESC
                  LIMIT %s
@@ -389,6 +439,9 @@ class PostgresDatabase:
                             -- A finding that had been resolved and came back
                             -- restarts its clock; one that never closed keeps
                             -- the earliest first_seen we know about.
+                            acked_as_noise = finding_state.acked_as_noise AND finding_state.resolved_at IS NULL,
+                            first_acked_at = CASE WHEN finding_state.resolved_at IS NOT NULL
+                                THEN NULL ELSE finding_state.first_acked_at END,
                             first_seen    = CASE
                                 WHEN finding_state.resolved_at IS NOT NULL
                                     THEN EXCLUDED.first_seen
@@ -432,7 +485,7 @@ class PostgresDatabase:
             )
         return report_id
 
-    def ack_report(self, report_id: str, hours: int) -> int:
+    def ack_report(self, report_id: str, hours: int, *, noise: bool = False) -> int:
         """Suppress every finding in a report for ``hours``. Returns rows acked."""
         until = datetime.now(timezone.utc) + timedelta(hours=hours)
         with self._pool.connection() as conn:
@@ -449,11 +502,12 @@ class PostgresDatabase:
             cur = conn.execute(
                 """
                 UPDATE finding_state
-                   SET ack_until = %s
+                   SET ack_until = %s, first_acked_at = COALESCE(first_acked_at, now()),
+                       acked_as_noise = acked_as_noise OR %s
                  WHERE fingerprint = ANY(%s)
                    AND resolved_at IS NULL
                 """,
-                (until, fingerprints),
+                (until, noise, fingerprints),
             )
             return cur.rowcount
 
@@ -496,6 +550,10 @@ class PostgresDatabase:
                     fingerprint, tool_name, tool_args, last_actor
                 ) VALUES (%s, %s, %s, %s)
                 ON CONFLICT (fingerprint, tool_name) DO UPDATE SET
+                    verified          = CASE WHEN resolution_memory.tool_args = EXCLUDED.tool_args
+                                             THEN resolution_memory.verified ELSE NULL END,
+                    times_verified    = CASE WHEN resolution_memory.tool_args = EXCLUDED.tool_args
+                                             THEN resolution_memory.times_verified ELSE 0 END,
                     tool_args         = EXCLUDED.tool_args,
                     last_confirmed_at = now(),
                     times_confirmed   = resolution_memory.times_confirmed + 1,
@@ -509,7 +567,7 @@ class PostgresDatabase:
         with self._pool.connection() as conn:
             cur = conn.execute(
                 """
-                SELECT tool_name, tool_args, times_confirmed,
+                SELECT tool_name, tool_args, times_confirmed, verified, times_verified,
                        first_confirmed_at, last_confirmed_at, last_actor
                   FROM resolution_memory
                  WHERE fingerprint = %s
@@ -518,6 +576,150 @@ class PostgresDatabase:
                 (fingerprint,),
             )
             return list(cur.fetchall())
+
+
+    # -- governance ---------------------------------------------------------
+
+    def attach_approval_message(self, session_id, proposal_id, ts):
+        with self._pool.connection() as conn:
+            conn.execute("""
+                UPDATE sessions SET slack_message_ts = %s, updated_at = now()
+                WHERE id = %s AND status = 'interrupted' AND pending_actions -> 0 ->> 'proposal_id' = %s
+            """, (ts, session_id, proposal_id))
+
+    def review_proposal(self, session_id, proposal_id, identity, *, reject=False, replacement=None):
+        """Single transaction claims resumption, including across API/Slack processes."""
+        from psycopg.types.json import Jsonb
+
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT status, pending_actions FROM sessions WHERE id = %s FOR UPDATE", (session_id,)
+            ).fetchone()
+            actions = row["pending_actions"] if row else None
+            if (not row or row["status"] != "interrupted" or not actions
+                    or any(a.get("proposal_id") != proposal_id or not a.get("plan") for a in actions)):
+                return None
+            if replacement:
+                conn.execute("UPDATE sessions SET pending_actions = %s, updated_at = now() WHERE id = %s",
+                             (Jsonb(replacement), session_id))
+                return {"status": "interrupted", "count": 0, "required": replacement[0]["plan"]["approvals"]}
+            if reject:
+                counts = [0] * len(actions)
+            else:
+                counts = []
+                added = False
+
+                def realm(principal):
+                    prefix, sep, _ = principal.partition(":")
+                    return prefix if sep and prefix in {"slack", "oidc"} else "configured"
+
+                for action in actions:
+                    voters = conn.execute("SELECT identity FROM pending_action_approvals WHERE action_id = %s",
+                                          (action["id"],)).fetchall()
+                    if voters and any(realm(v["identity"]) != realm(identity) for v in voters):
+                        return {"status": "realm_conflict"}
+                for action in actions:
+                    inserted = conn.execute(
+                        "INSERT INTO pending_action_approvals(action_id, identity) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                        (action["id"], identity),
+                    )
+                    added |= bool(inserted.rowcount)
+                    count = conn.execute(
+                        "SELECT count(*) AS n FROM pending_action_approvals WHERE action_id = %s", (action["id"],)
+                    ).fetchone()["n"]
+                    counts.append(count)
+            needed = [a["plan"]["approvals"] for a in actions]
+            ready = reject or all(n >= m for n, m in zip(counts, needed))
+            if ready:
+                conn.execute("UPDATE sessions SET status = 'running', updated_at = now() WHERE id = %s", (session_id,))
+            return {"status": "running" if ready else "interrupted", "count": min(counts), "required": max(needed),
+                    "duplicate": not reject and not added}
+
+    def verification_findings(self, namespace, name):
+        from monitor_state import parse_fingerprint
+
+        with self._pool.connection() as conn:
+            rows = conn.execute("""
+                SELECT fingerprint, reason, first_seen FROM finding_state
+                WHERE namespace = %s AND resolved_at IS NULL AND lower(kind) IN ('pod', 'deployment')
+                ORDER BY first_seen
+            """, (namespace,)).fetchall()
+        return [{**r, "first_seen": r["first_seen"].isoformat()} for r in rows
+                if (identity := parse_fingerprint(r["fingerprint"])) and identity[2] == name]
+
+    def record_verification(self, *, action_id, finding, tool, args, automatic, verified):
+        from autonomy import signature
+        from psycopg.types.json import Jsonb
+
+        fingerprint = finding["fingerprint"] if finding else None
+        first_seen = finding["first_seen"] if finding else None
+        fix_signature = signature(tool, args)
+        with self._pool.connection() as conn:
+            inserted = conn.execute("""
+                INSERT INTO verification_outcomes(action_id, fingerprint, episode_started, fix_signature, automatic, verified)
+                VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING action_id
+            """, (action_id, fingerprint, first_seen, fix_signature, automatic, verified)).fetchone()
+            if not fingerprint or not inserted:
+                return
+            if automatic and not verified:
+                conn.execute("INSERT INTO autonomy_disabled(fingerprint) VALUES (%s) ON CONFLICT DO NOTHING", (fingerprint,))
+            confirmed = conn.execute("""
+                SELECT count(DISTINCT episode_started) AS n FROM verification_outcomes
+                WHERE fingerprint = %s AND fix_signature = %s AND verified AND NOT automatic
+            """, (fingerprint, fix_signature)).fetchone()["n"]
+            conn.execute("""
+                INSERT INTO resolution_memory(fingerprint, tool_name, tool_args, times_confirmed, verified, times_verified)
+                VALUES (%s, %s, %s, 0, %s, %s)
+                ON CONFLICT (fingerprint, tool_name) DO UPDATE SET
+                    tool_args = EXCLUDED.tool_args, verified = EXCLUDED.verified, times_verified = EXCLUDED.times_verified
+            """, (fingerprint, tool, Jsonb(args), verified, confirmed))
+
+    def autonomy_confirmations(self, fingerprint, fix_signature):
+        with self._pool.connection() as conn:
+            return conn.execute("""
+                SELECT count(DISTINCT episode_started) AS n FROM verification_outcomes
+                WHERE fingerprint = %s AND fix_signature = %s AND verified AND NOT automatic
+                  AND NOT EXISTS (SELECT 1 FROM autonomy_disabled AS d WHERE d.fingerprint = %s)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM autonomy_claims c WHERE c.fingerprint = %s AND NOT EXISTS (
+                          SELECT 1 FROM verification_outcomes v WHERE v.fingerprint = c.fingerprint
+                            AND v.episode_started = c.episode_started AND v.automatic
+                      )
+                  )
+            """, (fingerprint, fix_signature, fingerprint, fingerprint)).fetchone()["n"]
+
+    def sre_metrics(self, interval_minutes):
+        with self._pool.connection() as conn:
+            return conn.execute("""
+                WITH reviews AS (
+                    SELECT avg((decision = 'approve')::int) AS approval_rate,
+                           avg((decision = 'reject')::int) AS rejection_rate
+                    FROM hitl_audit WHERE decision IN ('approve', 'reject')
+                ), verification AS (
+                    SELECT avg(verified::int) AS verification_success_rate FROM verification_outcomes
+                ), episodes AS (
+                    SELECT f.*, v.first_fix, a.approved_at
+                    FROM finding_state f
+                    LEFT JOIN LATERAL (
+                        SELECT min(ts) AS first_fix
+                        FROM verification_outcomes WHERE fingerprint = f.fingerprint AND episode_started = f.first_seen
+                    ) v ON true
+                    LEFT JOIN LATERAL (
+                        SELECT min(ts) AS approved_at FROM hitl_audit
+                        WHERE decision IN ('approve', 'approval-recorded')
+                          AND governance ->> 'fingerprint' = f.fingerprint AND ts >= f.first_seen
+                          AND (f.resolved_at IS NULL OR ts <= f.resolved_at)
+                    ) a ON true
+                ), findings AS (
+                    SELECT avg(extract(epoch FROM (LEAST(first_acked_at, approved_at) - first_seen))) AS mtta_seconds,
+                           avg(extract(epoch FROM (resolved_at - first_seen))) AS mttr_seconds,
+                           avg((acked_as_noise OR (resolved_at IS NOT NULL
+                                AND resolved_at <= first_seen + make_interval(mins => %s)
+                                AND first_fix IS NULL AND approved_at IS NULL))::int) AS false_positive_rate
+                    FROM episodes
+                )
+                SELECT * FROM reviews CROSS JOIN verification CROSS JOIN findings
+            """, (interval_minutes,)).fetchone()
 
 
 def init_persistence(database_url: str = "") -> tuple[Any, Any, Any]:

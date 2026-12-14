@@ -20,13 +20,22 @@ from config import (
     FS_TOOL_RUN_LIMIT,
 )
 from llm import get_deep_model, get_main_model
+from middleware.approval_policy import ApprovalPolicyMiddleware
 from memory_store import HOT_MEMORY_PATH, SKILL_SOURCE, SKILLS_READ_ONLY, build_backend
 from middleware.history import FindingHistory
 from middleware.runbook_guard import RunbookGuard
 from middleware.tool_output import ToolOutputCap
 from middleware.tool_search import AnthropicToolSearch
 from subagents import build_subagents
-from tools import ALL_WRITE_TOOL_NAMES, DEFERRED_READ_TOOL_NAMES, INTEGRATION_PROMPT_NOTES, READ_TOOLS
+from tools import (
+    ALL_WRITE_TOOL_NAMES,
+    DEFERRED_READ_TOOL_NAMES,
+    INCIDENT_INTERRUPT_ON,
+    INCIDENT_WRITE_TOOLS,
+    INTEGRATION_PROMPT_NOTES,
+    READ_TOOLS,
+    WRITE_TOOLS,
+)
 
 # Read-heavy filesystem tools that caused the original runaway-loop cost
 # incident (agent grep/read_file-ing files in a cycle). Capped tightly below.
@@ -48,7 +57,7 @@ class AnthropicPromptCaching(AgentMiddleware):
         return await handler(self._cached_request(request))
 
 
-def _build_middleware(backend, *, orchestrator=False, db=None) -> list:
+def _build_middleware(backend, *, orchestrator=False, db=None, approval=None) -> list:
     """Put the byte cap inside the framework's eviction wrapper."""
     middleware = [
         FilesystemMiddleware(backend=backend, tool_token_limit_before_evict=max(1, TOOL_OUTPUT_MAX_CHARS // 4)),
@@ -73,7 +82,26 @@ def _build_middleware(backend, *, orchestrator=False, db=None) -> list:
         *(ToolCallLimitMiddleware(tool_name=name, run_limit=FS_TOOL_RUN_LIMIT, exit_behavior="continue")
           for name in _FS_READ_TOOLS),
     ])
+    if approval is not None:
+        middleware.append(approval)
     return middleware
+
+
+
+def _subagent_gate(name):
+    """The governance gate for subagents that may mutate anything.
+
+    Read-only specialists are write-free by construction (checked in
+    ``build_subagents``), so they get no gate: it would treat their structured
+    response tool as an unknown mutation. The change-executor gate covers every
+    Kubernetes and incident write, and replaces the subagent's native interrupt.
+    """
+    if name != "change-executor":
+        return None
+    return ApprovalPolicyMiddleware(
+        gated_tools=[*WRITE_TOOLS, *INCIDENT_WRITE_TOOLS],
+        plain_hitl_tools=INCIDENT_INTERRUPT_ON,
+    )
 
 
 SYSTEM_PROMPT = f"""You are a Kubernetes SRE agent. Diagnose from evidence and report what is unknown.
@@ -139,12 +167,13 @@ def create_sre_agent(
         model=get_main_model(),
         tools=tools,
         system_prompt=SYSTEM_PROMPT + "\n\n" + INTEGRATION_PROMPT_NOTES,
-        subagents=list(build_subagents(lambda: _build_middleware(backend), deep_model=get_deep_model())),
+        subagents=list(build_subagents(lambda name: _build_middleware(backend, approval=_subagent_gate(name)),
+                                        deep_model=get_deep_model())),
         backend=backend,
         skills=[SKILL_SOURCE],
         memory=[HOT_MEMORY_PATH],
         permissions=[SKILLS_READ_ONLY],
-        middleware=_build_middleware(backend, orchestrator=True, db=db),
+        middleware=_build_middleware(backend, orchestrator=True, db=db, approval=ApprovalPolicyMiddleware()),
         checkpointer=checkpointer,
         store=store,
     )

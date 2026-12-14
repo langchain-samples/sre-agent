@@ -1,50 +1,26 @@
-# Cluster-wide write permissions for the SRE bot.
-#
-# Granted across all namespaces via ClusterRole + ClusterRoleBinding.
-# ALL writes are still gated by HITL (human approval) inside the agent.
----
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+kind: Role
 metadata:
   name: sre-agent-writer
-  labels:
-    app.kubernetes.io/name: sre-agent
 rules:
   - apiGroups: ["apps"]
-    resources:
-      - deployments
-      - deployments/scale
-      - statefulsets
-      - daemonsets
-    verbs: ["patch", "update"]
-
+    resources: ["deployments", "statefulsets", "daemonsets"]
+    verbs: ["patch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    verbs: ["get", "patch"]
   - apiGroups: ["autoscaling"]
-    resources:
-      - horizontalpodautoscalers
-    verbs: ["create", "patch", "update", "delete"]
-
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["patch"]
   - apiGroups: ["networking.k8s.io"]
-    resources:
-      - ingresses
-    verbs: ["create", "patch", "update", "delete"]
-
+    resources: ["ingresses"]
+    verbs: ["patch"]
   - apiGroups: [""]
-    resources:
-      - pods
+    resources: ["configmaps", "services"]
+    verbs: ["patch"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
     verbs: ["delete"]
-
-  - apiGroups: [""]
-    resources:
-      - nodes
-    verbs: ["patch", "update"]
-
-  - apiGroups: [""]
-    resources:
-      - configmaps
-      - services
-    verbs: ["create", "patch", "update", "delete"]
-
-  # Custom resource writes — all CRD groups, gated by HITL
-  - apiGroups: ["*"]
-    resources: ["*"]
-    verbs: ["create", "patch", "update", "delete"]

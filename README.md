@@ -8,14 +8,23 @@ An autonomous Kubernetes SRE agent. It monitors cluster health, diagnoses issues
 - **Human-in-the-loop (HITL)** — every write operation (restart, scale, patch, delete) pauses for explicit approval. Approving or rejecting in Slack confirms the decision inline (who decided, and the outcome) and removes the buttons, so an action can't be double-triggered
 - **Slack integration** — alerts, health reports, and HITL approve/reject buttons via Socket Mode (no public ingress needed). Mention the bot in a channel and it replies in-thread
 - **Fast interactive health checks** — a "run a health check" mention is served by the same bounded path as the scheduler (direct cluster reads + a single structured-output call), so it returns in seconds and can never hit the agent's recursion limit — unlike routing it through the full orchestrator
-- **Custom resource support** — the change-executor can create, update, and delete CRD instances, so it can remove an operator's top-level custom resource (e.g. an `lgps.apps.langchain.ai`) instead of fighting the operator's reconciliation loop
+- **Custom resource awareness** — the agent reads CRDs and their instances to diagnose stuck operators. Custom resource and Helm writes are denied by the governance policy until they have a dry-run preview and rollback plan
 - **Model gateway support** — route Claude calls through a LangChain/LangSmith model gateway by setting `ANTHROPIC_BASE_URL`; unset, it calls Anthropic directly
 - **Anthropic or OpenAI** — `LLM_PROVIDER` picks the model backend (`anthropic`, the default, or `openai`); model IDs for both the main agent and read-only subagents are independently overridable (see `llm.py`, `config.py`)
 - **Scheduled monitoring** — periodic cluster health checks on a configurable interval. The scheduler collects cluster state directly via the Kubernetes client (no LLM tokens), then makes a single structured-output call to summarize findings
 - **Structured findings** — health analysis returns a typed `HealthReport` (see `schemas.py`) rather than free text, so Slack rendering reads typed fields instead of parsing markdown
 - **Two interfaces** — CLI for interactive use, FastAPI + web UI for in-cluster deployment
 - **Rendered chat UI** — the web UI renders assistant replies as Markdown (including tables) instead of plain text, and shows a live progress indicator while a request is running
-- **LangSmith tracing** — full observability of every agent run, with an eval dataset and online evaluators
+- **LangSmith tracing** — full observability of every agent run, with an eval dataset and online evaluators. Runs are labelled by trigger (`scheduled`, `mention`, `api`, `alert`) and cluster, and approve/reject decisions are recorded as feedback
+
+### Production hardening
+
+Each area has its own guide covering configuration, how to test it, and the production lesson behind it:
+
+- [Agent core](docs/agent-core.md) — per-thread scratch filesystem (the agent cannot read the repo or `.env`), guarded long-term runbook memory, skills, tail-preserving log offload, typed specialist findings, and an opt-in deep-investigation model tier
+- [Governance and earned autonomy](docs/governance-autonomy.md) — read-only base RBAC with namespaced writer grants, authenticated fail-closed approvals, policy-as-code with server-side dry-run previews, post-change verification, audit export, and SRE metrics
+- [Enterprise integrations](docs/enterprise-integrations.md) — authenticated Alertmanager/Datadog/PagerDuty intake, a "what changed" timeline, Prometheus and SLO burn rates, incident declaration and postmortem drafts, multi-cluster fingerprints, team routing, silences, and forecasts
+- [Testing](docs/testing.md) — offline replay of recorded cluster snapshots, real fault injection on kind, opt-in live-model checks, and the eval runner
 
 ## Example Output
 
@@ -99,9 +108,14 @@ python api.py         # API + web UI at http://localhost:8080
 | `POD_RESTART_NOTABLE` | No | Lifetime restart counts at or above this are reported as context, never a fault (default: `10`) |
 | `EVENT_MAX_AGE_MINUTES` | No | Warning events older than this are dropped (default: `60`) |
 | `DATABASE_URL` | No | Postgres DSN for durable state. Unset = in-memory, and pending approvals do not survive a restart |
-| `SLACK_APPROVER_IDS` | No | Comma-separated Slack user IDs allowed to approve changes. **Empty means anyone who can see the message may approve** |
+| `SLACK_APPROVER_IDS` | No | Comma-separated Slack user IDs allowed to approve changes. **Empty denies every Slack approval** unless `ALLOW_ANY_SLACK_APPROVER=true` |
+| `WRITE_NAMESPACES` | No | Namespaces the agent may propose writes in; must match the rendered writer RBAC. Empty means no writes are proposed |
+| `API_APPROVER_TOKENS` / `OIDC_ISSUER` | No | Authentication for web approvals; see [governance](docs/governance-autonomy.md) |
+| `POLICY_PATH` | No | Policy file (tiers, freezes, blast-radius limits); see `policy.example.yaml` |
+| `AUDIT_NAMESPACES` | No | Comma-separated namespaces for the scheduled deterministic audits (jobs, probes, replicas, privileged pods, service endpoints, PVCs). Empty disables them |
+| `CLUSTER_NAME` | No | Cluster label for fingerprints, memory, and traces (default: `default`) |
 | `DEFAULT_NAMESPACES` | No | Comma-separated namespaces to watch (default: auto-discover) |
-| `PROMETHEUS_URL` | No | Prometheus endpoint for richer metrics |
+| `PROMETHEUS_URL` | No | Prometheus endpoint for `prom_query`, SLO burn rates (`SLO_CONFIG_PATH`), and PVC forecasts |
 | `API_PORT` | No | Port for API server (default: `8080`) |
 | `TOOL_OUTPUT_MAX_CHARS` | No | Max characters a single tool result may add to context (default: `12000`) |
 | `CORS_ALLOW_ORIGINS` | No | Comma-separated browser origins allowed to call `/api/*`. Empty (default) means none; the bundled UI is same-origin and needs no grant |
@@ -158,12 +172,9 @@ curl -s localhost:8080/health | jq '{state_backend, durable_state}'
 
 ### RBAC
 
-The included manifests grant:
+The base manifests grant **read** on an enumerated set of resources (no wildcards, no Secrets) and **no writes**. Write access is a namespaced `Role` per entry in `WRITE_NAMESPACES`, rendered by `k8s/render-writer-rbac.py`; node cordon is a separate opt-in. Upgrading from the old cluster-wide writer requires deleting its `ClusterRoleBinding` and `ClusterRole` by hand. See [governance](docs/governance-autonomy.md).
 
-- **Read** on all resources cluster-wide (`ClusterRole: sre-agent-reader`)
-- **Write** (patch/update/delete) on all namespaces cluster-wide (`ClusterRole: sre-agent-writer`)
-
-All write operations are still gated by HITL regardless of RBAC.
+Every write is still gated by policy, a server-side dry-run, and human approval regardless of RBAC.
 
 ## Stopping the bot
 
@@ -297,8 +308,10 @@ cannot inflate the counters.
 
 ## Tests
 
+See [docs/testing.md](docs/testing.md) for the kind fault-injection suite (`make e2e-up e2e`), snapshot recording, live-model checks, and evals.
+
 ```bash
-python -m pytest tests/ -q          # unit tests; Postgres tests skip
+python -m pytest tests/ -q -m 'not e2e'   # unit tests; Postgres tests skip
 
 # With Postgres for the integration tests:
 docker run --rm -d --name pg -p 55433:5432 \

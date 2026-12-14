@@ -35,6 +35,10 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+          envFrom:
+            - secretRef:
+                name: sre-agent-governance
+                optional: true
           env:
             - name: ANTHROPIC_API_KEY
               valueFrom:
@@ -122,11 +126,6 @@ spec:
               value: "true"
             - name: MONITOR_ACK_HOURS
               value: "24"                 # how long the Slack "Ack" button mutes a finding
-            # Comma-separated Slack user IDs allowed to approve/reject cluster
-            # changes. EMPTY MEANS ANY workspace user who can see the message can
-            # approve — set this to lock approvals to your on-call rotation.
-            - name: SLACK_APPROVER_IDS
-              value: ""
             # - name: PROMETHEUS_URL
             #   value: "http://prometheus-server.monitoring.svc.cluster.local:9090"
           resources:
