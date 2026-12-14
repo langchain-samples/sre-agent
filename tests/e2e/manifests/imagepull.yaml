@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: workload
+  labels:
+    app: workload
+spec:
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 1
+  containers:
+  - name: workload
+    image: docker.io/library/python:sre-agent-fixture-tag-does-not-exist
+    command:
+    - python
+    - -c
+    - import time; time.sleep(3600)

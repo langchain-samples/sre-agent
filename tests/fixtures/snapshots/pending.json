@@ -1,0 +1,66 @@
+{
+  "audit": [
+    {
+      "kind": "Pod",
+      "latest_image": false,
+      "name": "workload",
+      "namespace": "e2e-pending",
+      "privileged": false
+    }
+  ],
+  "collected": {
+    "deployments": [],
+    "errors": [],
+    "events": [
+      {
+        "age_min": 0,
+        "count": 1,
+        "message": "",
+        "namespace": "e2e-pending",
+        "object": "Pod/workload",
+        "reason": "FailedScheduling"
+      }
+    ],
+    "hpas": [],
+    "node_metrics": [],
+    "nodes": [],
+    "pod_metrics": {},
+    "pods": [
+      {
+        "age": "0m",
+        "last_exit_code": null,
+        "last_termination": null,
+        "last_termination_min_ago": null,
+        "name": "workload",
+        "namespace": "e2e-pending",
+        "ready": false,
+        "restarts": 0,
+        "status": "Pending"
+      }
+    ],
+    "pvc_usage": {},
+    "unhealthy_pods": [
+      {
+        "age": "0m",
+        "last_exit_code": null,
+        "last_termination": null,
+        "last_termination_min_ago": null,
+        "name": "workload",
+        "namespace": "e2e-pending",
+        "ready": false,
+        "restarts": 0,
+        "status": "Pending"
+      }
+    ]
+  },
+  "namespace": "e2e-pending",
+  "raw_pods": [
+    {
+      "ago": 0,
+      "containers": [],
+      "name": "workload",
+      "phase": "Pending"
+    }
+  ],
+  "version": 1
+}

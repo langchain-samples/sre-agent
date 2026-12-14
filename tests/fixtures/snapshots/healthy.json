@@ -1,0 +1,124 @@
+{
+  "audit": [
+    {
+      "kind": "Deployment",
+      "missing_probes": false,
+      "name": "workload",
+      "namespace": "e2e-healthy",
+      "replicas": 2
+    },
+    {
+      "kind": "Pod",
+      "latest_image": false,
+      "name": "workload-74d9f47d86-kzjs6",
+      "namespace": "e2e-healthy",
+      "privileged": false
+    },
+    {
+      "kind": "Pod",
+      "latest_image": false,
+      "name": "workload-74d9f47d86-wbc8s",
+      "namespace": "e2e-healthy",
+      "privileged": false
+    },
+    {
+      "kind": "Service",
+      "matched": true,
+      "name": "workload",
+      "namespace": "e2e-healthy",
+      "ready_endpoints": true
+    }
+  ],
+  "collected": {
+    "deployments": [
+      {
+        "available": 2,
+        "desired": 2,
+        "name": "workload",
+        "namespace": "e2e-healthy",
+        "ready": 2
+      }
+    ],
+    "errors": [],
+    "events": [
+      {
+        "age_min": 0,
+        "count": 1,
+        "message": "",
+        "namespace": "e2e-healthy",
+        "object": "Pod/workload-74d9f47d86-kzjs6",
+        "reason": "Unhealthy"
+      },
+      {
+        "age_min": 0,
+        "count": 1,
+        "message": "",
+        "namespace": "e2e-healthy",
+        "object": "Pod/workload-74d9f47d86-wbc8s",
+        "reason": "Unhealthy"
+      }
+    ],
+    "hpas": [],
+    "node_metrics": [],
+    "nodes": [],
+    "pod_metrics": {},
+    "pods": [
+      {
+        "age": "0m",
+        "last_exit_code": null,
+        "last_termination": null,
+        "last_termination_min_ago": null,
+        "name": "workload-74d9f47d86-kzjs6",
+        "namespace": "e2e-healthy",
+        "ready": true,
+        "restarts": 0,
+        "status": "Running"
+      },
+      {
+        "age": "0m",
+        "last_exit_code": null,
+        "last_termination": null,
+        "last_termination_min_ago": null,
+        "name": "workload-74d9f47d86-wbc8s",
+        "namespace": "e2e-healthy",
+        "ready": true,
+        "restarts": 0,
+        "status": "Running"
+      }
+    ],
+    "pvc_usage": {},
+    "unhealthy_pods": []
+  },
+  "namespace": "e2e-healthy",
+  "raw_pods": [
+    {
+      "ago": 3,
+      "containers": [
+        {
+          "last_term": null,
+          "ready": true,
+          "restarts": 0,
+          "term": null,
+          "waiting": null
+        }
+      ],
+      "name": "workload-74d9f47d86-kzjs6",
+      "phase": "Running"
+    },
+    {
+      "ago": 3,
+      "containers": [
+        {
+          "last_term": null,
+          "ready": true,
+          "restarts": 0,
+          "term": null,
+          "waiting": null
+        }
+      ],
+      "name": "workload-74d9f47d86-wbc8s",
+      "phase": "Running"
+    }
+  ],
+  "version": 1
+}
