@@ -11,7 +11,9 @@ database; persistence lives in ``persistence.py``.
 """
 from __future__ import annotations
 
+import os
 import re
+from urllib.parse import quote
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Iterable, Optional
@@ -74,6 +76,12 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")[:60]
 
 
+def _cluster_prefix() -> str:
+    cluster = os.getenv("CLUSTER_NAME", "default").strip() or "default"
+    # The default continues to use the original format, including old acks.
+    return f"cluster={quote(cluster, safe='')}/" if cluster != "default" else ""
+
+
 def fingerprint(finding) -> str:
     """Derive a stable identity for a ``schemas.Finding``.
 
@@ -88,9 +96,9 @@ def fingerprint(finding) -> str:
     reason = (getattr(finding, "reason", "") or "").strip()
 
     if not kind and not name and not reason:
-        return f"{ns}/~/{_slug(getattr(finding, 'title', ''))}"
+        return f"{_cluster_prefix()}{ns}/~/{_slug(getattr(finding, 'title', ''))}"
 
-    return f"{ns}/{kind.lower()}/{name.lower()}:{_slug(reason)}"
+    return f"{_cluster_prefix()}{ns}/{kind.lower()}/{name.lower()}:{_slug(reason)}"
 
 
 def parse_fingerprint(fp: str) -> Optional[tuple[str, str, str]]:
@@ -102,6 +110,8 @@ def parse_fingerprint(fp: str) -> Optional[tuple[str, str, str]]:
     Safe to split on ``/`` and ``:`` because Kubernetes resource names cannot
     contain either character.
     """
+    if fp.startswith("cluster="):
+        fp = fp.partition("/")[2]
     try:
         ns, kind, rest = fp.split("/", 2)
     except ValueError:
@@ -232,6 +242,10 @@ def diff_report(
     now = now or datetime.now(timezone.utc)
     diff = ReportDiff()
 
+    # Other clusters can share a database, but this run cannot close their rows.
+    prefix = _cluster_prefix()
+    stored = {fp: row for fp, row in stored.items()
+              if (fp.startswith(prefix) if prefix else not fp.startswith("cluster="))}
     current = _dedupe(getattr(report, "findings", []) or [])
 
     for fp, finding in current.items():

@@ -156,6 +156,8 @@ def _collect_cluster_data() -> dict:
     """
     from tools.k8s_client import core_v1, apps_v1, autoscaling_v2, custom_objects
     from kubernetes.client.rest import ApiException
+    from grouping import pod_context
+    from routing import owner
 
     result: dict = {
         "nodes": [],
@@ -199,6 +201,8 @@ def _collect_cluster_data() -> dict:
                 "name": p.metadata.name,
                 "status": status,
                 "restarts": sum((cs.restart_count or 0) for cs in (p.status.container_statuses or [])),
+                "owner": owner(p.metadata),
+                **pod_context(p),
                 "age": _age(p.metadata.creation_timestamp),
                 **extra,
             }
@@ -280,6 +284,7 @@ def _collect_cluster_data() -> dict:
                 "desired": spec_replicas,
                 "ready": ready,
                 "available": (d.status.available_replicas or 0),
+                "owner": owner(d.metadata),
             })
     except Exception as e:
         result["errors"].append(f"deployments: {e}")
@@ -638,6 +643,9 @@ def _format_snapshot(data: dict) -> str:
                 f"  [{e['namespace']}] {e['object']} — {e['reason']} ({when}): {e['message'][:110]}"
             )
 
+    if data.get("enterprise_evidence"):
+        lines.extend(["\n=== SLO AND FORECAST EVIDENCE ===", *data["enterprise_evidence"]])
+
     # Collection errors
     if data["errors"]:
         lines.append("\n=== COLLECTION ERRORS ===")
@@ -783,7 +791,7 @@ def _analyse_snapshot(snapshot: str) -> "HealthReport":
         )
 
 
-def run_structured_health_check() -> tuple["HealthReport", dict]:
+def run_structured_health_check(db=None) -> tuple["HealthReport", dict]:
     """Run the bounded, deterministic health check and return (report, raw_data).
 
     This is the canonical health-check implementation shared by the scheduler
@@ -793,9 +801,34 @@ def run_structured_health_check() -> tuple["HealthReport", dict]:
     limit — unlike routing a "health check" request through the full Deep
     Agents orchestrator.
     """
+    from monitor_state import SEVERITY_RANK, fingerprint
+    from schemas import Finding
+    from tools.forecast import forecast_findings
+    from tools.observability import Burn, scheduled_burns
+
     data = _collect_cluster_data()
+    predicted, notes = forecast_findings(data, db)
+    for burn in scheduled_burns():
+        if isinstance(burn, Burn):
+            notes.append(f"SLO {burn.service}: {burn.level} — {burn.detail}")
+            if burn.level in ("page", "ticket"):
+                predicted.append(Finding(
+                    kind="Service", namespace=burn.namespace, resource_name=burn.service,
+                    severity="critical" if burn.level == "page" else "warning",
+                    title=f"SLO error budget burning on {burn.service}", detail=burn.detail,
+                    reason="SLOBurnRate",
+                ))
+        else:
+            notes.append(burn)
+    data["enterprise_evidence"] = [*notes, *(f"{f.title}: {f.detail}" for f in predicted)]
     snapshot = _format_snapshot(data)
     report = _analyse_snapshot(snapshot)
+    if predicted:
+        # Deterministic fast-burn and expiry evidence cannot be down-ranked by the model.
+        identities = {fingerprint(f) for f in predicted}
+        findings = [*predicted, *(f for f in report.findings if fingerprint(f) not in identities)]
+        findings.sort(key=lambda f: -SEVERITY_RANK[f.severity])
+        report = report.model_copy(update={"findings": findings, "overall_severity": findings[0].severity})
     return report, data
 
 
@@ -875,7 +908,11 @@ class MonitoringScheduler:
     def _do_check(self, session_id: str):
         """Synchronous: collect data + one model call, then diff. Runs in thread pool."""
         try:
-            report, data = run_structured_health_check()
+            from grouping import filtered_diff, load_silences
+            from integrations.incidents import capture_findings
+            from routing import send_team_reports
+
+            report, data = run_structured_health_check(self._db)
             now = datetime.now(timezone.utc)
 
             # Advance state first so a Slack failure below cannot cause the next
@@ -884,6 +921,8 @@ class MonitoringScheduler:
             diff = diff_report(report, self._db.load_tracked_findings(), now)
             self._db.apply_diff(diff, now)
             self._correlate_resolutions(diff.resolved)
+            capture_findings(diff.new + diff.escalated)
+            diff = filtered_diff(diff, load_silences(), now)
 
             log.info(
                 "Health check complete (session=%s, check=%d, severity=%s, %s, unhealthy_pods=%d)",
@@ -916,17 +955,9 @@ class MonitoringScheduler:
                 return
 
             if self._notifier.enabled:
-                report_id = self._db.save_report([d.fingerprint for d in diff.active])
-                self._notifier.send_structured_report(
-                    report,
-                    source="scheduled digest" if digest_due and not diff.should_notify(
-                        MONITOR_NOTIFY_ON_RESOLVED
-                    ) else "scheduled",
-                    # Without a database there is no history, so every finding
-                    # would read as NEW every hour. Omit the labels rather than
-                    # assert something untrue.
-                    diff=diff if self._db.available else None,
-                    report_id=report_id,
+                send_team_reports(
+                    self._notifier, self._db, report, diff, data,
+                    digest_due=digest_due, notify_resolved=MONITOR_NOTIFY_ON_RESOLVED,
                 )
         except Exception as e:
             log.exception("Scheduled health check failed (session=%s)", session_id)
