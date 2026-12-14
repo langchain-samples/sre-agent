@@ -236,6 +236,11 @@ class SlackNotifier:
                         },
                         "action_id": "sre_ack",
                         "value": report_id,
+                    }, {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "Ack as noise"},
+                        "action_id": "sre_ack_noise",
+                        "value": report_id,
                     }],
                 }],
             })
@@ -379,6 +384,7 @@ class SlackNotifier:
         self,
         session_id: str,
         action_description: str,
+        *, proposal_id: str = "", channel: str | None = None, thread_ts: str | None = None,
     ) -> Optional[str]:
         """
         Post an approval request with Approve / Reject buttons.
@@ -393,13 +399,8 @@ class SlackNotifier:
                 "type": "header",
                 "text": {"type": "plain_text", "text": ":warning:  SRE Bot — Approval Required"},
             },
-            {
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": f"The SRE bot wants to apply a change:\n```{action_description[:1200]}```",
-                },
-            },
+            *({"type": "section", "text": {"type": "plain_text", "text": action_description[i:i + 2800]}}
+              for i in range(0, min(len(action_description), 40_000), 2800)),
             {
                 "type": "actions",
                 "block_id": f"hitl_{session_id}",
@@ -409,21 +410,42 @@ class SlackNotifier:
                         "text": {"type": "plain_text", "text": "✓  Approve"},
                         "style": "primary",
                         "action_id": "sre_approve",
-                        "value": session_id,
+                        "value": f"{session_id}:{proposal_id}" if proposal_id else session_id,
                     },
                     {
                         "type": "button",
                         "text": {"type": "plain_text", "text": "✗  Reject"},
                         "style": "danger",
                         "action_id": "sre_reject",
-                        "value": session_id,
+                        "value": f"{session_id}:{proposal_id}" if proposal_id else session_id,
                     },
                 ],
             },
         ]
+        if channel:
+            try:
+                return self._client.chat_postMessage(channel=channel, thread_ts=thread_ts,
+                                                     blocks=blocks, text="Approval Required")["ts"]
+            except Exception:
+                log.exception("Could not post approval card in thread")
+                return None
         return self._post(blocks=blocks, color="#d69e2e", text=":warning: Approval Required")
 
-    def mark_hitl_processing(self, message_ts: str, actor: str, action: str):
+    def hitl_waiting(self, message_ts, count, required, *, channel=None, thread_ts=None):
+        self.send_write_outcome(f"Approvals: {count}/{required} distinct approvers. The write is still paused.",
+                                channel=channel, thread_ts=thread_ts or message_ts)
+
+    def send_write_outcome(self, text, *, channel=None, thread_ts=None):
+        if not self.enabled:
+            return None
+        try:
+            return self._client.chat_postMessage(channel=channel or self._channel_id or self.channel,
+                                                 thread_ts=thread_ts, text=text[:2900], mrkdwn=False)["ts"]
+        except Exception:
+            log.exception("Could not send write outcome")
+            return None
+
+    def mark_hitl_processing(self, message_ts: str, actor: str, action: str, *, channel=None):
         """Swap the Approve/Reject buttons for an in-flight 'processing' state.
 
         Called immediately on button click so the user can't double-click and gets
@@ -437,7 +459,7 @@ class SlackNotifier:
             # omitted fields intact, so we must REPLACE `attachments` (not just set
             # top-level blocks) to actually remove the buttons.
             self._client.chat_update(
-                channel=self._channel_id or self.channel,
+                channel=channel or self._channel_id or self.channel,
                 ts=message_ts,
                 text=f":hourglass_flowing_sand: {action} processing",
                 blocks=[],
@@ -463,6 +485,7 @@ class SlackNotifier:
         approved: bool,
         actor: str = "",
         result: str = "",
+        *, channel=None,
     ):
         """Replace the HITL message with the outcome (removes buttons)."""
         if not self.enabled or not message_ts:
@@ -478,7 +501,7 @@ class SlackNotifier:
             # Replace the attachment (which holds the buttons) so they're removed;
             # setting only top-level blocks would leave the buttoned attachment intact.
             self._client.chat_update(
-                channel=self._channel_id or self.channel,
+                channel=channel or self._channel_id or self.channel,
                 ts=message_ts,
                 text=f"{emoji} Change {verdict}",
                 blocks=[],

@@ -21,6 +21,7 @@ from config import (
     FS_TOOL_RUN_LIMIT,
 )
 from llm import get_main_model
+from middleware.approval_policy import ApprovalPolicyMiddleware
 from tools import READ_TOOLS
 from subagents import ALL_SUBAGENTS
 
@@ -125,7 +126,7 @@ def _build_middleware() -> list:
             )
         )
 
-    return middleware
+    return [*middleware, ApprovalPolicyMiddleware()]
 
 SYSTEM_PROMPT = f"""You are an autonomous SRE (Site Reliability Engineering) bot specializing in Kubernetes.
 
@@ -225,7 +226,11 @@ def create_sre_agent(
         model=get_main_model(),
         tools=tools,
         system_prompt=SYSTEM_PROMPT,
-        subagents=ALL_SUBAGENTS,
+        subagents=[
+            {**sub, "interrupt_on": {}, "middleware": [*sub.get("middleware", []), ApprovalPolicyMiddleware()]}
+            if sub["name"] == "change-executor" else sub
+            for sub in ALL_SUBAGENTS
+        ],
         backend=FilesystemBackend(root_dir=".", virtual_mode=True),
         middleware=_build_middleware(),
         checkpointer=checkpointer,

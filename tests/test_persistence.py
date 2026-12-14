@@ -28,7 +28,9 @@ pytestmark = pytest.mark.skipif(
     not TEST_DSN, reason="TEST_DATABASE_URL not set"
 )
 
-NOW = datetime(2026, 8, 4, 12, 0, tzinfo=timezone.utc)
+# Production retention is relative to Postgres now(); a fixed calendar date
+# stops testing the intended recent-history behavior once it ages past seven days.
+NOW = datetime.now(timezone.utc) - timedelta(days=1)
 
 
 @pytest.fixture(scope="module")
@@ -46,7 +48,8 @@ def clean(db):
     with db._pool.connection() as conn:
         conn.execute(
             "TRUNCATE sessions, hitl_audit, finding_state, monitor_reports, "
-            "monitor_meta, resolution_memory"
+            "monitor_meta, resolution_memory, pending_action_approvals, "
+            "verification_outcomes, autonomy_claims, autonomy_disabled"
         )
     yield
 
@@ -304,3 +307,54 @@ def test_unusable_dsn_degrades_to_memory(dsn):
     assert isinstance(database, NullDatabase)
     assert not database.available
     assert type(checkpointer).__name__ in ("MemorySaver", "InMemorySaver")
+
+
+def test_governance_quorum_is_distinct_durable_and_revision_scoped(db):
+    action = {"id": "a", "proposal_id": "p", "name": "scale", "args": {}, "plan": {"approvals": 2}}
+    db.save_session({**SESSION, "pending_actions": [action]})
+    sid = SESSION["id"]
+    assert db.review_proposal(sid, "p", "slack:u1")["count"] == 1
+    assert db.review_proposal(sid, "p", "slack:u1")["duplicate"]
+    assert db.review_proposal(sid, "p", "oidc:u2")["status"] == "realm_conflict"
+    new = {**action, "id": "b", "proposal_id": "p2"}
+    assert db.review_proposal(sid, "p", "slack:u1", replacement=[new])["count"] == 0
+    assert db.review_proposal(sid, "p", "slack:u2") is None
+    assert db.review_proposal(sid, "p2", "slack:u2")["status"] == "interrupted"
+    assert db.review_proposal(sid, "p2", "slack:u1")["status"] == "running"
+    assert db.review_proposal(sid, "p2", "slack:u3") is None
+    assert db.load_session(sid)["status"] == "running"
+
+
+def test_verified_episode_counts_claim_once_and_failure_disables(db):
+    from autonomy import signature
+
+    f = finding()
+    fp = fingerprint(f)
+    tool = "kubectl_scale_deployment"
+    args = {"namespace": "prod", "deployment_name": "api", "replicas": 3}
+    key = signature(tool, args)
+    db.apply_diff(diff_report(report(f), {}, NOW), NOW)
+    for i in (1, 1, 2, 3):
+        db.record_verification(action_id=f"action-{i}", finding={"fingerprint": fp, "first_seen": NOW - timedelta(days=i)},
+                               tool=tool, args=args, automatic=False, verified=True)
+    assert db.autonomy_confirmations(fp, key) == 3
+    assert db.autonomy_confirmations(fp, signature(tool, {**args, "replicas": 4})) == 0
+    assert db.find_known_fixes(fp)[0]["times_verified"] == 3
+    assert db.claim_autonomy(fp, NOW, key, 3)
+    assert not db.claim_autonomy(fp, NOW, key, 3)
+    db.record_verification(action_id="auto", finding={"fingerprint": fp, "first_seen": NOW},
+                           tool=tool, args=args, automatic=True, verified=False)
+    assert db.autonomy_confirmations(fp, key) == 0
+    assert db.find_known_fixes(fp)[0]["verified"] is False
+    assert db.sre_metrics(60)["verification_success_rate"] == 0.75
+
+
+def test_metrics_distinguish_ack_noise_from_ordinary_ack(db):
+    f = finding()
+    fp = fingerprint(f)
+    db.apply_diff(diff_report(report(f), {}, NOW), NOW)
+    report_id = db.save_report([fp])
+    assert db.ack_report(report_id, 24) == 1
+    assert db.sre_metrics(60)["false_positive_rate"] == 0
+    assert db.ack_report(report_id, 24, noise=True) == 1
+    assert db.sre_metrics(60)["false_positive_rate"] == 1

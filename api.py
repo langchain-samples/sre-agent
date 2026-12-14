@@ -9,14 +9,15 @@ import threading
 import uuid
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from langgraph.types import Command
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
@@ -30,6 +31,13 @@ from config import (
     make_agent_config,
 )
 from response_text import response_text
+from auth import canonical_identity, require_approver, slack_approver_allowed, slack_unrestricted, validate_auth_settings
+from audit_export import AuditExporter
+import autonomy
+import verification
+from middleware import approval_policy as governance
+from policy import load_policy
+
 
 load_dotenv()
 
@@ -79,6 +87,7 @@ class Session:
     slack_thread_ts: Optional[str] = None  # thread to reply in
     pending_hitl_actor: Optional[str] = None      # set on click, cleared on finalize
     pending_hitl_approved: Optional[bool] = None  # set on click, cleared on finalize
+    auto_authorized: bool = False  # ephemeral; only set by authenticated Slack entrypoints
     event_queue: asyncio.Queue = field(default_factory=asyncio.Queue)
 
     def to_row(self) -> dict:
@@ -121,6 +130,10 @@ _notifier = None   # set in lifespan
 _agent = None      # set in lifespan
 _scheduler = None  # set in lifespan
 _db = None         # set in lifespan (persistence.PostgresDatabase | NullDatabase)
+_main_loop = None
+_verify_tasks = set()
+_audit_export = AuditExporter()
+on_decision = []  # integration callbacks: (session, decision, verified_actor_id)
 
 
 def _save(session: Session) -> None:
@@ -178,56 +191,129 @@ def _get_session(session_id: str) -> Session:
 
 
 def _extract_action_requests(interrupts) -> list[dict]:
-    """Pull structured {"name", "args"} pairs out of langgraph interrupts."""
-    actions: list[dict] = []
+    actions = []
+    proposal_id = uuid.uuid4().hex
     for interrupt in interrupts:
         val = interrupt.value if hasattr(interrupt, "value") else {}
         if not isinstance(val, dict):
             continue
         for req in val.get("action_requests", []) or []:
-            if isinstance(req, dict):
-                actions.append({
-                    "name": req.get("name") or req.get("action") or "",
-                    "args": req.get("args") or req.get("arguments") or {},
-                })
+            if not isinstance(req, dict):
+                continue
+            try:
+                plan = json.loads(req.get("description", ""))
+                if not isinstance(plan, dict) or not (plan.get("changes") or plan.get("plain")) or not plan.get("approvals"):
+                    plan = None
+            except (ValueError, TypeError):
+                plan = None
+            actions.append({
+                "id": uuid.uuid4().hex, "proposal_id": proposal_id,
+                "review_key": (plan or {}).get("review_key"),
+                "name": req.get("name") or req.get("action") or "",
+                "args": req.get("args") or req.get("arguments") or {}, "plan": plan,
+            })
     return actions
 
 
+def _proposal(session):
+    return (session.pending_actions[0].get("proposal_id") if session.pending_actions else None)
+
+
+def _approval_description(actions):
+    parts = []
+    for action in actions:
+        plan = action.get("plan")
+        if not plan:
+            return "No validated governance plan; start a new proposal."
+        if plan.get("plain"):
+            parts.append(f"{action['name']}: {plan['description']} (one human approval, no Kubernetes preview).\n"
+                         + json.dumps(action["args"], sort_keys=True)[:1800])
+            continue
+        parts.append(f"{action['name']}: policy passed ({', '.join(plan['tiers'])}); "
+                     f"{plan['approvals']} distinct approval(s) required.")
+        if plan.get("suggest"):
+            parts.append("Eligible for earned autonomy; this deployment is in suggest mode.")
+        for c in plan["changes"]:
+            verb, kind, ns, name = c["target"]
+            parts.append(f"{verb} {kind} {ns}/{name}\nRollback: {c['rollback']['summary']}\n{c['diff']}")
+    return "\n".join(parts)
+
+
 def _audit(session: Session, decision: str, actor: str = "", actor_id: str = "",
-           result: str = "") -> None:
-    """Append one immutable audit row per tool call covered by this decision."""
-    if _db is None:
+           result: str = "", actions=None) -> None:
+    """Append each decision, then enqueue its off-cluster metadata independently."""
+    actions = actions if actions is not None else session.pending_actions
+    for action in actions or [{}]:
+        plan = action.get("plan") or {}
+        metadata = {
+            "proposal_id": action.get("proposal_id"), "action_id": action.get("id"),
+            "fingerprint": (plan.get("finding") or {}).get("fingerprint"),
+            "required_approvals": plan.get("approvals"),
+            "rollback": [c["rollback"] for c in plan.get("changes", [])],
+        }
+        event = dict(session_id=session.id, thread_id=session.thread_id, decision=decision, actor=actor,
+                     actor_id=actor_id, source=session.source, tool_name=action.get("name", ""), governance=metadata)
+        try:
+            if _db is not None:
+                _db.record_decision(**event, tool_args=action.get("args") or {}, result=result)
+        except Exception:
+            log.exception("Failed to write HITL audit row (session=%s)", session.id)
+        # Do not export raw tool arguments or rollback payloads (may contain configuration).
+        _audit_export.send({**event, "ts": datetime.now(timezone.utc).isoformat(), "governance": {**metadata, "rollback": [r["summary"] for r in metadata["rollback"]]}})
+    for callback in on_decision:
+        try:
+            callback(session, decision, actor_id)
+        except Exception:
+            log.exception("HITL decision callback failed")
+
+
+def _review(session, proposal_id, actor, *, reject=False, replacement=None):
+    if not _db or not _db.available:
+        raise HTTPException(503, "Durable approval storage is required for writes")
+    if session.status != SessionStatus.INTERRUPTED or not proposal_id or proposal_id != _proposal(session):
+        raise HTTPException(409, "This approval card is not current; refresh the proposal")
+    review = _db.review_proposal(session.id, proposal_id, actor, reject=reject, replacement=replacement)
+    if review is None:
+        raise HTTPException(409, "This proposal changed or is already resolved")
+    if review["status"] == "realm_conflict":
+        raise HTTPException(409, "This quorum must use the same identity provider or an administrator-configured identity mapping")
+    if replacement:
+        session.pending_actions = replacement
+        session.interrupt_data = [_approval_description(replacement)]
+    elif review["status"] == "running":
+        session.status = SessionStatus.RUNNING
+    return review
+
+
+def _post_approval(session):
+    if not _notifier or not _notifier.enabled or not _proposal(session):
         return
-    actions = session.pending_actions or []
-    try:
-        if not actions:
-            _db.record_decision(
-                session_id=session.id, thread_id=session.thread_id,
-                decision=decision, actor=actor, actor_id=actor_id,
-                source=session.source, result=result,
-            )
-            return
-        for action in actions:
-            _db.record_decision(
-                session_id=session.id, thread_id=session.thread_id,
-                decision=decision, actor=actor, actor_id=actor_id,
-                source=session.source, tool_name=action.get("name", ""),
-                tool_args=action.get("args") or {}, result=result,
-            )
-    except Exception:
-        log.exception("Failed to write HITL audit row (session=%s)", session.id)
+    proposal_id = _proposal(session)
+    ts = _notifier.send_hitl_request(session.id, _approval_description(session.pending_actions),
+                                   proposal_id=proposal_id, channel=session.slack_channel,
+                                   thread_ts=session.slack_thread_ts)
+    if ts and session.status == SessionStatus.INTERRUPTED and _proposal(session) == proposal_id:
+        session.slack_message_ts = ts
+        if _db:
+            _db.attach_approval_message(session.id, proposal_id, ts)
+
+
+def _approval_progress(session, review):
+    if _notifier and session.slack_message_ts:
+        _notifier.hitl_waiting(session.slack_message_ts, review["count"], review["required"],
+                               channel=session.slack_channel, thread_ts=session.slack_thread_ts)
+
+
+def _resume_decisions(session):
+    decisions = []
+    for action in session.pending_actions:
+        decisions.append({"type": "edit", "edited_action": {"name": action["name"], "args": action["args"]}}
+                         if action.get("edited") else {"type": "approve"})
+    return Command(resume={"decisions": decisions})
 
 
 def _approver_allowed(user_id: str) -> bool:
-    """Whether a Slack user may approve/reject a cluster mutation.
-
-    An empty SLACK_APPROVER_IDS keeps the historical behaviour — anyone who can
-    see the message can click — so turning on durability does not lock out an
-    existing on-call rotation. Set it to restrict approvals to named users.
-    """
-    if not SLACK_APPROVER_IDS:
-        return True
-    return user_id in SLACK_APPROVER_IDS
+    return slack_approver_allowed(user_id, SLACK_APPROVER_IDS)
 
 
 # ---------------------------------------------------------------------------
@@ -243,7 +329,7 @@ def _finalize_hitl_message(session: Session, result_text: str = ""):
         session.slack_message_ts,
         approved=bool(session.pending_hitl_approved),
         actor=session.pending_hitl_actor,
-        result=result_text,
+        result=result_text, channel=session.slack_channel,
     )
     session.pending_hitl_actor = None
     session.pending_hitl_approved = None
@@ -260,8 +346,8 @@ def _handle_result(result: dict, session: Session, loop):
 
     if interrupts:
         session.status = SessionStatus.INTERRUPTED
-        session.interrupt_data = [str(i) for i in interrupts]
         session.pending_actions = _extract_action_requests(interrupts)
+        session.interrupt_data = [_approval_description(session.pending_actions)]
         # Resume must send exactly one decision per pending tool call.
         session.pending_decisions = max(len(session.pending_actions), 1)
 
@@ -269,14 +355,7 @@ def _handle_result(result: dict, session: Session, loop):
         # session that was not written down.
         _save(session)
 
-        # Notify via Slack
-        if _notifier and _notifier.enabled:
-            ts = _notifier.send_hitl_request(
-                session.id,
-                "\n".join(session.interrupt_data),
-            )
-            session.slack_message_ts = ts
-            _save(session)
+        _post_approval(session)
 
         asyncio.run_coroutine_threadsafe(
             session.event_queue.put({"type": "interrupt", "data": session.interrupt_data}),
@@ -313,9 +392,125 @@ def _handle_result(result: dict, session: Session, loop):
             )
 
 
+def _invoke_scoped(agent, input_, config, session):
+    resume = input_.resume if isinstance(input_, Command) else None
+    approved = isinstance(resume, dict) and all(
+        d.get("type") in {"approve", "edit"} for d in resume.get("decisions", [])
+    )
+    with governance.execution_scope(session, session.pending_actions if approved else ()):
+        return agent.invoke(input_, config=config)
+
+
+def _run_direct_approval(session, loop):
+    action = session.pending_actions[0]
+    tool = governance.get_tool(action["name"])
+    try:
+        with governance.execution_scope(session):
+            text = governance.execute_approved(action["name"], action["args"], action["plan"],
+                                               lambda: tool.invoke(action["args"]), action_id=action["id"])
+    except Exception:
+        log.exception("Rollback execution refused or failed")
+        text = "Rollback refused or failed; inspect current state and propose a fresh rollback."
+    from langchain_core.messages import AIMessage
+    _handle_result({"messages": [AIMessage(content=text)]}, session, loop)
+
+
+def _offer_rollback(session, metadata):
+    changes = metadata.get("changes", [])
+    if len(changes) != 1 or any(a.get("direct") for a in session.pending_actions):
+        return False
+    rollback = changes[0]["rollback"]
+    tool, args = rollback.get("tool"), rollback.get("args")
+    if not tool:
+        return False
+    try:
+        plan = governance.prepare(tool, args)
+        # Restore only the exact state this action produced, not a later
+        # operator/controller change or a replacement with the same name.
+        if not changes[0].get("applied_hash") or changes[0]["applied_hash"] != plan["changes"][0]["before_hash"]:
+            return False
+        # Do not offer a no-op rollback if the original action did not change replicas.
+        if tool == "kubectl_scale_deployment" and not plan["changes"][0]["replicas_delta"]:
+            return False
+    except Exception:
+        log.warning("Rollback did not pass current policy and server dry-run")
+        return False
+    action = {"id": uuid.uuid4().hex, "proposal_id": uuid.uuid4().hex, "direct": True,
+              "name": tool, "args": args, "plan": plan}
+    rollback_session_id = f"rollback-{uuid.uuid4().hex}"
+    rollback_session = _track(Session(id=rollback_session_id, thread_id=rollback_session_id,
+                                      status=SessionStatus.INTERRUPTED, source="rollback",
+                                      slack_channel=session.slack_channel, slack_thread_ts=session.slack_thread_ts,
+                                      pending_actions=[action], interrupt_data=[_approval_description([action])]))
+    _post_approval(rollback_session)
+    return bool(rollback_session.slack_message_ts)
+
+
+async def _verify_after(session, name, args, plan, automatic, succeeded, action_id):
+    if automatic:
+        action = {"id": action_id, "name": name, "args": args, "plan": plan}
+        await asyncio.to_thread(_audit, session, "auto", "automation", "system:autonomy", actions=[action])
+        if _notifier and _notifier.enabled:
+            await asyncio.to_thread(_notifier.send_write_outcome, f"Automatic change {'applied' if succeeded else 'failed'}: {name}",
+                                    channel=session.slack_channel, thread_ts=session.slack_thread_ts)
+        if succeeded:
+            await asyncio.to_thread(_offer_rollback, session, plan)
+    if succeeded and plan["workload"] and plan["baseline"]:
+        baseline = verification.Snapshot(**plan["baseline"])
+        ok, reason = await verification.watch(*plan["workload"], baseline, finding=plan["finding"],
+                                              expected_replicas=args.get("replicas"))
+    else:
+        ok, reason = False, ("no deterministic verification probe for this operation" if succeeded else
+                             "write failed or did not complete")
+    await asyncio.to_thread(_db.record_verification, action_id=action_id, finding=plan["finding"],
+                            tool=name, args=args, automatic=automatic, verified=ok)
+    if ok and plan["finding"]:
+        for callback in verification.on_verified:
+            try:
+                await asyncio.to_thread(callback, plan["finding"]["fingerprint"], name, args)
+            except Exception:
+                log.exception("Verified resolution callback failed")
+    if _notifier and _notifier.enabled:
+        manual_plan = ""
+        if not ok:
+            manual_plan = " " + " ".join(c["rollback"]["summary"] for c in plan["changes"])
+        await asyncio.to_thread(_notifier.send_write_outcome,
+                                f"{name}: {'verified' if ok else 'not verified'} — {reason}.{manual_plan}",
+                                channel=session.slack_channel, thread_ts=session.slack_thread_ts)
+        if not ok and succeeded and not automatic:
+            await asyncio.to_thread(_offer_rollback, session, plan)
+
+
+def _schedule_verification(session, name, args, plan, automatic, succeeded, action_id):
+    if not session or not _main_loop or not _db:
+        return
+
+    source = replace(session, slack_thread_ts=session.slack_thread_ts or session.slack_message_ts)
+
+    def launch():
+        job = asyncio.create_task(_verify_after(source, name, args, plan, automatic, succeeded, action_id))
+        _verify_tasks.add(job)
+
+        def finished(task):
+            _verify_tasks.discard(task)
+            if not task.cancelled() and task.exception():
+                log.error("Verification watcher failed", exc_info=task.exception())
+
+        job.add_done_callback(finished)
+
+    _main_loop.call_soon_threadsafe(launch)
+
+
+def _slack_review_error(body, client, actor_id, text):
+    try:
+        client.chat_postEphemeral(channel=body["channel"]["id"], user=actor_id, text=text)
+    except Exception:
+        log.exception("Could not acknowledge stale approval card")
+
+
 def _run_agent_sync(agent, messages: list[dict], config: dict, session: Session, loop):
     try:
-        result = agent.invoke({"messages": messages}, config=config)
+        result = _invoke_scoped(agent, {"messages": messages}, config, session)
         _handle_result(result, session, loop)
     except Exception as e:
         log.exception("Agent error (session=%s)", session.id)
@@ -328,7 +523,7 @@ def _run_agent_sync(agent, messages: list[dict], config: dict, session: Session,
 
 def _resume_agent_sync(agent, command: Command, config: dict, session: Session, loop):
     try:
-        result = agent.invoke(command, config=config)
+        result = _invoke_scoped(agent, command, config, session)
         _handle_result(result, session, loop)
     except Exception as e:
         log.exception("Resume error (session=%s)", session.id)
@@ -344,12 +539,15 @@ def _do_approve(session: Session, loop):
     session.status = SessionStatus.RUNNING
     _save(session)
     session.event_queue = asyncio.Queue()
+    if session.pending_actions and session.pending_actions[0].get("direct"):
+        loop.run_in_executor(_executor, _run_direct_approval, session, loop)
+        return
     config = make_agent_config(session.thread_id)
     loop.run_in_executor(
         _executor,
         _resume_agent_sync,
         _agent,
-        Command(resume={"decisions": [{"type": "approve"}] * session.pending_decisions}),
+        _resume_decisions(session),
         config,
         session,
         loop,
@@ -361,6 +559,12 @@ def _do_reject(session: Session, reason: str, loop):
     session.status = SessionStatus.RUNNING
     _save(session)
     session.event_queue = asyncio.Queue()
+    if session.pending_actions and session.pending_actions[0].get("direct"):
+        _finalize_hitl_message(session, "Rollback rejected")
+        session.status = SessionStatus.DONE
+        session.pending_actions = []
+        _save(session)
+        return
     config = make_agent_config(session.thread_id)
     loop.run_in_executor(
         _executor,
@@ -413,17 +617,14 @@ def _post_agent_result_to_slack(result: dict, session: Session, client, channel:
     interrupts = result.get("__interrupt__", [])
     if interrupts:
         session.status = SessionStatus.INTERRUPTED
-        session.interrupt_data = [str(i) for i in interrupts]
         session.slack_channel = channel
         session.slack_thread_ts = thread_ts
         session.pending_actions = _extract_action_requests(interrupts)
+        session.interrupt_data = [_approval_description(session.pending_actions)]
         session.pending_decisions = max(len(session.pending_actions), 1)
         _save(session)
 
-        if _notifier and _notifier.enabled:
-            ts = _notifier.send_hitl_request(session.id, "\n".join(session.interrupt_data))
-            session.slack_message_ts = ts
-            _save(session)
+        _post_approval(session)
 
         alerts_channel = os.getenv("SLACK_CHANNEL", "#sre-alerts")
         client.chat_update(
@@ -455,7 +656,7 @@ def _run_for_slack(text: str, session: Session, client, channel: str, thread_ts:
     )
     try:
         config = make_agent_config(session.thread_id)
-        result = _agent.invoke({"messages": [{"role": "user", "content": text}]}, config=config)
+        result = _invoke_scoped(_agent, {"messages": [{"role": "user", "content": text}]}, config, session)
         _post_agent_result_to_slack(result, session, client, channel, thread_ts, thinking["ts"])
     except Exception as e:
         session.status = SessionStatus.ERROR
@@ -533,7 +734,7 @@ def _resume_for_slack(command, session: Session, client):
     )
     try:
         config = make_agent_config(session.thread_id)
-        result = _agent.invoke(command, config=config)
+        result = _invoke_scoped(_agent, command, config, session)
         _finalize_hitl_message(session)
         _post_agent_result_to_slack(result, session, client, channel, thread_ts, thinking["ts"])
     except Exception as e:
@@ -603,6 +804,7 @@ def _start_slack_bolt(main_loop: asyncio.AbstractEventLoop):
                 session.slack_thread_ts = thread_ts
                 _save(session)
 
+            session.auto_authorized = event.get("user") in SLACK_APPROVER_IDS
             log.info("Slack mention from %s: %s", event.get("user"), text[:80])
             # Submit to executor so this handler returns immediately (prevents Slack retries).
             # Health-check/audit requests use the bounded single-model path so they can
@@ -620,7 +822,7 @@ def _start_slack_bolt(main_loop: asyncio.AbstractEventLoop):
             replies — a silent return leaves someone believing they stopped a
             cluster change when they did not.
             """
-            session_id = body["actions"][0]["value"]
+            session_id, _, proposal_id = body["actions"][0]["value"].partition(":")
             user = body.get("user", {}) or {}
             actor = user.get("name") or "unknown"
             actor_id = user.get("id") or ""
@@ -664,7 +866,7 @@ def _start_slack_bolt(main_loop: asyncio.AbstractEventLoop):
                     f"(status={session.status.value})."
                 )
                 return None
-            return session, actor, actor_id
+            return session, actor, actor_id, proposal_id
 
         @bolt.action("sre_approve")
         def handle_approve(ack, body, client):
@@ -672,12 +874,23 @@ def _start_slack_bolt(main_loop: asyncio.AbstractEventLoop):
             resolved = _resolve_click(body, client, "approve")
             if resolved is None:
                 return
-            session, actor, actor_id = resolved
+            session, actor, actor_id, proposal_id = resolved
             log.info("Slack approve from %s for session %s", actor, session.id)
-            _audit(session, "approve", actor=actor, actor_id=actor_id)
+            try:
+                verified_id = canonical_identity(f"slack:{actor_id}")
+                review = _review(session, proposal_id, verified_id)
+            except HTTPException as exc:
+                _slack_review_error(body, client, actor_id, exc.detail)
+                return
+            if not review.get("duplicate"):
+                _audit(session, "approve" if review["status"] == "running" else "approval-recorded",
+                       actor=actor, actor_id=verified_id)
+            if review["status"] != "running":
+                _approval_progress(session, review)
+                return
 
             if _notifier and session.slack_message_ts:
-                _notifier.mark_hitl_processing(session.slack_message_ts, actor, "Approval")
+                _notifier.mark_hitl_processing(session.slack_message_ts, actor, "Approval", channel=session.slack_channel)
             session.pending_hitl_actor = actor
             session.pending_hitl_approved = True
             _save(session)
@@ -687,7 +900,7 @@ def _start_slack_bolt(main_loop: asyncio.AbstractEventLoop):
                 _save(session)
                 _executor.submit(
                     _resume_for_slack,
-                    Command(resume={"decisions": [{"type": "approve"}] * session.pending_decisions}),
+                    _resume_decisions(session),
                     session,
                     client,
                 )
@@ -700,13 +913,19 @@ def _start_slack_bolt(main_loop: asyncio.AbstractEventLoop):
             resolved = _resolve_click(body, client, "reject")
             if resolved is None:
                 return
-            session, actor, actor_id = resolved
+            session, actor, actor_id, proposal_id = resolved
             log.info("Slack reject from %s for session %s", actor, session.id)
-            _audit(session, "reject", actor=actor, actor_id=actor_id)
+            try:
+                verified_id = canonical_identity(f"slack:{actor_id}")
+                _review(session, proposal_id, verified_id, reject=True)
+            except HTTPException as exc:
+                _slack_review_error(body, client, actor_id, exc.detail)
+                return
+            _audit(session, "reject", actor=actor, actor_id=verified_id)
 
             reason = ""
             if _notifier and session.slack_message_ts:
-                _notifier.mark_hitl_processing(session.slack_message_ts, actor, "Rejection")
+                _notifier.mark_hitl_processing(session.slack_message_ts, actor, "Rejection", channel=session.slack_channel)
             session.pending_hitl_actor = actor
             session.pending_hitl_approved = False
             _save(session)
@@ -723,7 +942,7 @@ def _start_slack_bolt(main_loop: asyncio.AbstractEventLoop):
             else:
                 _do_reject(session, reason, main_loop)
 
-        @bolt.action("sre_ack")
+        @bolt.action(re.compile(r"^sre_ack(_noise)?$"))
         def handle_ack(ack, body, client):
             """Mute every finding in a monitoring report for MONITOR_ACK_HOURS.
 
@@ -733,6 +952,7 @@ def _start_slack_bolt(main_loop: asyncio.AbstractEventLoop):
             """
             ack()
             report_id = body["actions"][0]["value"]
+            noise = body["actions"][0]["action_id"] == "sre_ack_noise"
             user = body.get("user", {}) or {}
             actor = user.get("name") or "unknown"
             channel_id = (body.get("channel") or {}).get("id")
@@ -740,7 +960,7 @@ def _start_slack_bolt(main_loop: asyncio.AbstractEventLoop):
             acked = 0
             if _db is not None:
                 try:
-                    acked = _db.ack_report(report_id, MONITOR_ACK_HOURS)
+                    acked = _db.ack_report(report_id, MONITOR_ACK_HOURS, noise=noise)
                 except Exception:
                     log.exception("Ack failed (report=%s)", report_id)
 
@@ -783,10 +1003,17 @@ from contextlib import asynccontextmanager
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _notifier, _agent, _scheduler, _db
+    global _notifier, _agent, _scheduler, _db, _main_loop
 
     from llm import validate_provider_credentials
+    validate_auth_settings(SLACK_APPROVER_IDS)
     validate_provider_credentials()
+    load_policy()
+    autonomy.mode()
+    autonomy.minimum_confirmations()
+    verification.verify_window()
+    _main_loop = asyncio.get_running_loop()
+    _audit_export.start()
 
     # 1. Durable state (Postgres, or in-memory fallback). Built first so the
     #    agent, session table, audit log, and scheduler all share one pool.
@@ -796,6 +1023,9 @@ async def lifespan(app: FastAPI):
     # 2. Slack notifier
     from slack_notifier import make_notifier
     _notifier = make_notifier()
+    governance.configure(db=_db, on_executed=_schedule_verification,
+                         auto_enabled=bool(_db.available and _notifier.enabled and SLACK_APPROVER_IDS
+                                           and os.getenv("SLACK_APP_TOKEN")))
 
     # 3. Slack tool
     from tools.slack import make_slack_notification_tool
@@ -838,13 +1068,18 @@ async def lifespan(app: FastAPI):
     log.info(
         "SRE Bot ready (scheduler=%dm, slack=%s, state=%s, approvers=%s)",
         interval, _notifier.enabled, _db.kind,
-        f"{len(SLACK_APPROVER_IDS)} allowlisted" if SLACK_APPROVER_IDS else "unrestricted",
+        f"{len(SLACK_APPROVER_IDS)} allowlisted" if SLACK_APPROVER_IDS else ("unrestricted" if slack_unrestricted() else "deny all"),
     )
     yield
 
     # Shutdown
     if _scheduler:
         await _scheduler.stop()
+    governance.configure(db=None, on_executed=None)
+    for job in list(_verify_tasks):
+        job.cancel()
+    await asyncio.gather(*_verify_tasks, return_exceptions=True)
+    _audit_export.stop()
     if _db is not None:
         _db.close()
     log.info("SRE Bot shutdown")
@@ -853,8 +1088,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="SRE Bot", version="1.0.0", lifespan=lifespan)
 # Empty by default. The bundled UI is same-origin so it needs no CORS grant, and
 # a wildcard here let any page read /api/audit through an open port-forward.
-# NOTE: this blocks the browser path only. Anything that can reach the port
-# directly still has unauthenticated access to every /api route.
+# Read/chat routes remain unauthenticated; deploy behind your access proxy.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ALLOW_ORIGINS,
@@ -874,15 +1108,18 @@ class ChatRequest(BaseModel):
 
 class ApproveRequest(BaseModel):
     session_id: str
+    proposal_id: str = ""
 
 
 class RejectRequest(BaseModel):
     session_id: str
+    proposal_id: str = ""
     reason: str = ""
 
 
 class EditRequest(BaseModel):
     session_id: str
+    proposal_id: str = ""
     args: dict[str, Any]
 
 
@@ -903,11 +1140,12 @@ def health():
         "scheduler_running": _scheduler._running if _scheduler else False,
         "state_backend": _db.kind if _db else "uninitialized",
         "durable_state": _db.available if _db else False,
-        "approvals_restricted": bool(SLACK_APPROVER_IDS),
+        "audit_export_failures": _audit_export.failed,
+        "approvals_restricted": bool(SLACK_APPROVER_IDS) or not slack_unrestricted(),
     }
 
 
-@app.get("/api/audit")
+@app.get("/api/audit", dependencies=[Depends(require_approver)])
 def audit_trail(limit: int = 50):
     """Recent HITL decisions — who approved or rejected which cluster change."""
     if _db is None or not _db.available:
@@ -926,6 +1164,7 @@ def audit_trail(limit: int = 50):
                 "tool_name": r.get("tool_name"),
                 "tool_args": r.get("tool_args"),
                 "result": r.get("result"),
+                "governance": r.get("governance"),
             }
             for r in rows
         ],
@@ -940,8 +1179,8 @@ async def chat(req: ChatRequest):
         session_id = str(uuid.uuid4())
         session = _track(Session(id=session_id, thread_id=session_id, source="api"))
 
-    if session.status == SessionStatus.RUNNING:
-        raise HTTPException(409, "Session is already running")
+    if session.status in (SessionStatus.RUNNING, SessionStatus.INTERRUPTED):
+        raise HTTPException(409, "Session is running or awaiting approval")
 
     session.status = SessionStatus.RUNNING
     _save(session)
@@ -988,64 +1227,74 @@ def get_session_status(session_id: str):
         "source": s.source,
         "last_response": s.last_response,
         "interrupt_data": s.interrupt_data,
+        "proposal_id": _proposal(s),
     }
 
 
 @app.post("/api/approve")
-async def approve(req: ApproveRequest):
-    """Approve a pending HITL action."""
+async def approve(req: ApproveRequest, actor: str = Depends(require_approver)):
     session = _get_session(req.session_id)
-    if session.status != SessionStatus.INTERRUPTED:
-        raise HTTPException(409, f"Session not interrupted (status={session.status})")
+    review = await asyncio.to_thread(_review, session, req.proposal_id, actor)
+    if not review.get("duplicate"):
+        _audit(session, "approve" if review["status"] == "running" else "approval-recorded", actor=actor, actor_id=actor)
+    if review["status"] != "running":
+        _approval_progress(session, review)
+        return {"session_id": session.id, **review}
     if _notifier and session.slack_message_ts:
-        _notifier.mark_hitl_processing(session.slack_message_ts, "api-user", "Approval")
-    # NOTE: this endpoint is unauthenticated, so the audit trail can only record
-    # "api-user". Slack clicks carry a real identity; HTTP approvals do not.
-    _audit(session, "approve", actor="api-user")
-    session.pending_hitl_actor = "api-user"
+        _notifier.mark_hitl_processing(session.slack_message_ts, actor, "Approval", channel=session.slack_channel)
+    session.pending_hitl_actor = actor
     session.pending_hitl_approved = True
-    _do_approve(session, asyncio.get_event_loop())
-    return {"session_id": session.id, "status": "running"}
+    _do_approve(session, asyncio.get_running_loop())
+    return {"session_id": session.id, **review}
 
 
 @app.post("/api/reject")
-async def reject(req: RejectRequest):
-    """Reject a pending HITL action."""
+async def reject(req: RejectRequest, actor: str = Depends(require_approver)):
     session = _get_session(req.session_id)
-    if session.status != SessionStatus.INTERRUPTED:
-        raise HTTPException(409, f"Session not interrupted (status={session.status})")
+    await asyncio.to_thread(_review, session, req.proposal_id, actor, reject=True)
     if _notifier and session.slack_message_ts:
-        _notifier.mark_hitl_processing(session.slack_message_ts, "api-user", "Rejection")
-    _audit(session, "reject", actor="api-user", result=req.reason)
-    session.pending_hitl_actor = "api-user"
+        _notifier.mark_hitl_processing(session.slack_message_ts, actor, "Rejection", channel=session.slack_channel)
+    _audit(session, "reject", actor=actor, actor_id=actor, result=req.reason)
+    session.pending_hitl_actor = actor
     session.pending_hitl_approved = False
-    _do_reject(session, req.reason, asyncio.get_event_loop())
+    _do_reject(session, req.reason, asyncio.get_running_loop())
     return {"session_id": session.id, "status": "running"}
 
 
 @app.post("/api/edit")
-async def edit(req: EditRequest):
-    """Edit the proposed action arguments then resume."""
+async def edit(req: EditRequest, actor: str = Depends(require_approver)):
+    """Stage a fresh preview. Editing never grants approval or resumes the graph."""
     session = _get_session(req.session_id)
-    if session.status != SessionStatus.INTERRUPTED:
-        raise HTTPException(409, f"Session not interrupted (status={session.status})")
-    # An edit is an approval with modified arguments — record what was actually
-    # authorised, not just that something was.
-    _audit(session, "edit", actor="api-user", result=json.dumps(req.args)[:2000])
-    session.status = SessionStatus.RUNNING
-    _save(session)
-    session.event_queue = asyncio.Queue()
-    loop = asyncio.get_event_loop()
-    loop.run_in_executor(
-        _executor,
-        _resume_agent_sync,
-        _agent,
-        Command(resume={"decisions": [{"type": "edit", "args": req.args}] * session.pending_decisions}),
-        make_agent_config(session.thread_id),
-        session,
-        loop,
-    )
-    return {"session_id": session.id, "status": "running"}
+    if len(session.pending_actions) != 1 or session.pending_actions[0].get("direct"):
+        raise HTTPException(409, "Only single agent-proposed actions can be edited")
+    old = session.pending_actions[0]
+    if (old.get("plan") or {}).get("plain"):
+        raise HTTPException(409, "This approval type does not allow editing")
+    try:
+        plan = await asyncio.to_thread(governance.prepare, old["name"], req.args)
+    except Exception as exc:
+        raise HTTPException(422, "Edited arguments did not pass policy and server dry-run") from exc
+    replacement = [{**old, "id": uuid.uuid4().hex, "proposal_id": uuid.uuid4().hex,
+                    "edited": True, "args": req.args, "plan": plan}]
+    review = await asyncio.to_thread(_review, session, req.proposal_id, actor, replacement=replacement)
+    _audit(session, "edit-proposed", actor=actor, actor_id=actor)
+    _post_approval(session)
+    return {"session_id": session.id, "proposal_id": _proposal(session), **review}
+
+
+@app.get("/api/metrics/sre", dependencies=[Depends(require_approver)])
+def sre_metrics():
+    return {"durable_state": bool(_db and _db.available), **(
+        _db.sre_metrics(int(os.getenv("MONITOR_INTERVAL_MINUTES", "30"))) if _db else {}
+    )}
+
+
+@app.get("/metrics", response_class=PlainTextResponse)
+def prometheus_metrics():
+    stats = _db.sre_metrics(int(os.getenv("MONITOR_INTERVAL_MINUTES", "30"))) if _db else {}
+    samples = [f"sre_audit_export_failures_total {_audit_export.failed}"]
+    samples.extend(f"sre_{metric} {float(value)}" for metric, value in stats.items() if value is not None)
+    return "\n".join(samples) + "\n"
 
 
 @app.post("/api/trigger-check")

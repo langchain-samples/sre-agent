@@ -12,15 +12,14 @@ rules:
       - namespaces
       - nodes
       - pods
-      - pods/log
       - events
       - services
       - persistentvolumeclaims
       - persistentvolumes
       - resourcequotas
       - configmaps
-      - serviceaccounts
-      - replicationcontrollers
+      - endpoints
+      - limitranges
     verbs: ["get", "list", "watch"]
 
   - apiGroups: ["apps"]
@@ -39,7 +38,6 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources:
       - ingresses
-      - ingressclasses
       - networkpolicies
     verbs: ["get", "list", "watch"]
 
@@ -65,7 +63,14 @@ rules:
       - customresourcedefinitions
     verbs: ["get", "list", "watch"]
 
-  # Read all custom resource instances across all CRD groups
-  - apiGroups: ["*"]
-    resources: ["*"]
-    verbs: ["get", "list", "watch"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles", "clusterrolebindings", "rolebindings"]
+    verbs: ["get", "list"]
+
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["get"]
+
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]

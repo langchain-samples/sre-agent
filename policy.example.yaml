@@ -1,0 +1,18 @@
+namespaces:
+  shop-prod: prod
+  shop-staging: staging
+  shop-dev: dev
+  shared-infrastructure: protected
+approvals: {prod: 2, staging: 1, dev: 1}
+auto_tiers: [dev]
+protected: [observability]
+max_replicas_delta: 2
+max_bulk_targets: 5
+max_deployment_pods_deleted_percent: 25
+freezes:
+  - start: "2026-12-24T00:00:00Z"
+    end: "2027-01-02T00:00:00Z"
+    namespaces: [shop-prod]
+tools:
+  kubectl_scale_bulk: {tiers: [dev, staging]}
+  kubectl_delete_pod: {approvals: 2}
