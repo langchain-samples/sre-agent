@@ -149,7 +149,7 @@ INTERRUPT_ON: dict[str, InterruptOnConfig] = {
 
 
 def _tool_error(tool_call, reason):
-    return ToolMessage(content=f"Change refused: {reason}", tool_call_id=tool_call["id"], status="error", name=tool_call["name"])
+    return ToolMessage(content=f"Change refused by the SRE bot's own change policy, before any approval or Kubernetes call: {reason}", tool_call_id=tool_call["id"], status="error", name=tool_call["name"])
 
 
 def _fingerprints(plan):

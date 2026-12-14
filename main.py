@@ -31,61 +31,62 @@ def check_env():
         sys.exit(1)
 
 
-def handle_interrupt(result: dict) -> str | None:
-    """Display interrupt details and prompt user for approve/reject/edit decision.
-    Returns the decision type or None to cancel."""
-    interrupts = result.get("__interrupt__", [])
-    if not interrupts:
-        return None
+def pending_actions(result: dict) -> list[dict]:
+    """Return the governance proposals behind a paused run."""
+    import api
 
-    for interrupt in interrupts:
-        console.print()
-        console.print(Panel(
-            str(interrupt),
-            title="[yellow bold]⚠ APPROVAL REQUIRED[/yellow bold]",
-            border_style="yellow",
-        ))
+    return api._extract_action_requests(result.get("__interrupt__", []))
 
-    console.print("[dim]Options: [bold]y[/bold]=approve  [bold]n[/bold]=reject  [bold]e[/bold]=edit  [bold]q[/bold]=quit[/dim]")
-    choice = Prompt.ask("Your decision", choices=["y", "n", "e", "q"], default="n")
-    return choice
+
+def show_proposal(actions: list[dict]) -> None:
+    import api
+
+    console.print()
+    console.print(Panel(
+        api._approval_description(actions),
+        title="[yellow bold]⚠ APPROVAL REQUIRED[/yellow bold]",
+        border_style="yellow",
+    ))
+
+
+def resume(agent, result: dict, config: dict, *, approve: bool, message: str = "") -> dict:
+    """Resume a paused run with the terminal user's decision.
+
+    The person at the terminal already holds the kubeconfig, so their approval
+    counts as the single approval that dev and staging tiers require. Changes
+    that need a quorum (production by default) go through Slack or the API.
+    """
+    from middleware import approval_policy as governance
+
+    actions = pending_actions(result)
+    if approve:
+        required = [(a.get("plan") or {}).get("approvals") for a in actions]
+        if not actions or any(n != 1 for n in required):
+            console.print("[red]This change needs more than one approver. "
+                          "Approve it through Slack or the authenticated API.[/red]")
+            approve, message = False, "This change needs a quorum; it was not approved in the terminal."
+    decision = {"type": "approve"} if approve else {"type": "reject", "message": message}
+    with governance.execution_scope(None, actions if approve else []):
+        return agent.invoke(
+            Command(resume={"decisions": [decision] * max(len(actions), 1)}),
+            config=config,
+        )
 
 
 def run_with_hitl(agent, messages: list[dict], config: dict) -> dict:
     """Invoke agent and handle any HITL interrupts in a loop."""
     result = agent.invoke({"messages": messages}, config=config)
 
-    while "__interrupt__" in result and result["__interrupt__"]:
-        choice = handle_interrupt(result)
-
-        if choice == "y":
-            result = agent.invoke(
-                Command(resume={"decisions": [{"type": "approve"}]}),
-                config=config,
-            )
-        elif choice == "n":
-            feedback = Prompt.ask("Reason for rejection (optional)", default="")
-            result = agent.invoke(
-                Command(resume={"decisions": [{"type": "reject", "message": feedback}]}),
-                config=config,
-            )
-        elif choice == "e":
-            console.print("[dim]Enter edited arguments as key=value pairs, one per line. Empty line to finish.[/dim]")
-            edited_args = {}
-            while True:
-                line = input("  ").strip()
-                if not line:
-                    break
-                if "=" in line:
-                    k, v = line.split("=", 1)
-                    edited_args[k.strip()] = v.strip()
-            result = agent.invoke(
-                Command(resume={"decisions": [{"type": "edit", "args": edited_args}]}),
-                config=config,
-            )
-        else:  # quit
+    while result.get("__interrupt__"):
+        show_proposal(pending_actions(result))
+        console.print("[dim]Options: [bold]y[/bold]=approve  [bold]n[/bold]=reject  [bold]q[/bold]=quit. "
+                      "To change the arguments, reject and ask again.[/dim]")
+        choice = Prompt.ask("Your decision", choices=["y", "n", "q"], default="n")
+        if choice == "q":
             console.print("[yellow]Cancelled.[/yellow]")
             return result
+        feedback = "" if choice == "y" else Prompt.ask("Reason for rejection (optional)", default="")
+        result = resume(agent, result, config, approve=choice == "y", message=feedback)
 
     return result
 
