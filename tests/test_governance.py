@@ -236,6 +236,10 @@ def test_verification_requires_ready_owner_and_original_signal(monkeypatch):
     assert asyncio.run(verification.watch("test", "web", baseline, **params))[0]
     monkeypatch.setattr(verification, "observe", lambda *_: baseline)
     assert not asyncio.run(verification.watch("test", "web", baseline, **{**params, "window_seconds": 0.02}))[0]
+    monkeypatch.setattr(verification, "observe", lambda *_: verification.Snapshot(
+        True, {"new": 0}, frozenset({"imagepullbackoff"}), "deploy", 2,
+    ))
+    assert not asyncio.run(verification.watch("test", "web", baseline, **{**params, "window_seconds": 0.02}))[0]
 
 
 def test_earned_autonomy_requires_exact_verified_threshold_and_tier(apps, monkeypatch):

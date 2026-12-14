@@ -11,6 +11,7 @@ from tools.kubernetes_write import _controller, _REQUEST_TIMEOUT
 
 log = logging.getLogger(__name__)
 on_verified = []  # integration callbacks: (fingerprint, tool_name, tool_args)
+_RUNTIME_FAILURES = frozenset({"crashloopbackoff", "oomkilled", "imagepullbackoff", "errimagepull"})
 
 
 @dataclass(frozen=True)
@@ -67,7 +68,7 @@ def signal_active(snapshot: Snapshot, reason: str) -> bool | None:
     reason = reason.lower().replace("-", "")
     if reason in {"notready", "deploymentnotready", "replicasmismatch", "rolloutstalled", "unavailable"}:
         return not snapshot.ready
-    if reason in {"crashloopbackoff", "oomkilled", "imagepullbackoff", "errimagepull"}:
+    if reason in _RUNTIME_FAILURES:
         return reason in snapshot.failures
     return None
 
@@ -98,7 +99,7 @@ async def watch(namespace: str, name: str, baseline: Snapshot, *, finding: dict 
                     previous = sample.restarts
                     original_clear = not finding or signal_active(sample, finding["reason"]) is False
                     # Reject common runtime failures even if readiness remains nominal.
-                    healthy = (sample.ready and not increased and original_clear
+                    healthy = (sample.ready and not increased and original_clear and not (_RUNTIME_FAILURES & sample.failures)
                                and (expected_replicas is None or sample.replicas == expected_replicas))
                     consecutive = consecutive + 1 if healthy else 0
                     if consecutive >= 2:
