@@ -43,7 +43,7 @@ def am(status='firing', namespace='shop', stamp='2026-05-03T01:05:00Z'):
     return {'version': '4', 'status': status, 'groupLabels': {'alertname': 'ServiceDown'},
             'externalURL': 'https://alerts.example.org', 'alerts': [{
                 'fingerprint': 'd04fef7c3267a00a', 'status': status,
-                'labels': {'namespace': namespace, 'deployment': 'storefront', 'severity': 'critical'},
+                'labels': {'alertname': 'ServiceDown', 'namespace': namespace, 'deployment': 'storefront', 'severity': 'critical'},
                 'startsAt': stamp, 'generatorURL': 'https://prom.example.org/graph',
                 'annotations': {'description': 'Untrusted alert annotation that never reaches the model.'},
             }]}
@@ -80,6 +80,7 @@ def test_alertmanager_renotify_resolve_and_reopen(handler, monkeypatch):
     for baseline, delta in [('baseline_1h', timedelta(hours=1)), ('baseline_1d', timedelta(days=1))]:
         assert datetime.fromisoformat(data['current'][0]) - datetime.fromisoformat(data[baseline][0]) == delta
         assert datetime.fromisoformat(data['current'][1]) - datetime.fromisoformat(data[baseline][1]) == delta
+    assert data['signal'] == 'ServiceDown'
     assert 'Untrusted alert annotation' not in prompt
 
 
@@ -122,6 +123,19 @@ def test_pagerduty_v3_signs_raw_body(handler, monkeypatch):
     assert client.post('/webhooks/pagerduty', content=body, headers=headers).json() == {'accepted': 1}
     assert client.post('/webhooks/pagerduty', content=body + b' ', headers=headers).status_code == 401
     assert len(calls) == 1 and calls[0].source == 'pagerduty'
+
+
+def test_pagerduty_scope_for_standard_service_reference(handler, monkeypatch):
+    client, calls, _ = handler
+    monkeypatch.setenv('PAGERDUTY_WEBHOOK_SECRET', 'pd-secret')
+    monkeypatch.setenv('PAGERDUTY_SCOPE_MAP', '{"PSERVICE": {"namespace":"shop","workload":"storefront"}}')
+    payload = {'event': {'event_type': 'incident.triggered', 'occurred_at': '2026-05-03T01:05:00Z',
+                         'data': {'id': 'PINCDNT', 'service': {'id': 'PSERVICE', 'type': 'service_reference'}}}}
+    body = json.dumps(payload).encode()
+    signature = hmac.digest(b'pd-secret', body, 'sha256').hex()
+    assert client.post('/webhooks/pagerduty', content=body,
+                       headers={'X-PagerDuty-Signature': f'v1={signature}'}).json() == {'accepted': 1}
+    assert calls[0].namespace == 'shop' and calls[0].workload == 'storefront'
 
 
 def test_api_mount_tags_agent_invocation(monkeypatch):

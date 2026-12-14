@@ -1,4 +1,7 @@
 """PagerDuty webhook v3."""
+import json
+import os
+
 from .alerts import normalize
 
 
@@ -13,6 +16,15 @@ def parse(payload):
     if not incident_id:
         raise ValueError('Expected PagerDuty incident id')
     labels = data.get('custom_details') or {}
+    service = (data.get('service') or {}).get('id')
+    if service and (mapping := os.getenv('PAGERDUTY_SCOPE_MAP')):
+        try:
+            scope = json.loads(mapping).get(service)
+        except (AttributeError, ValueError):
+            scope = None
+        if isinstance(scope, dict):
+            # Operator-supplied scope is authoritative for a PD service.
+            labels = {**labels, **{key: scope[key] for key in ('namespace', 'workload') if key in scope}}
     return [normalize('pagerduty', status, labels, event.get('occurred_at') or data.get('created_at'),
                       incident_id, {'PagerDuty': data.get('html_url')}, data.get('urgency'))]
 

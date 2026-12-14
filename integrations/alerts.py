@@ -58,6 +58,9 @@ def investigation_prompt(alert, now=None):
     start = max(now - timedelta(hours=1), min(alert.started_at - timedelta(minutes=5), now))
     context = {'source': alert.source, 'namespace': alert.namespace, 'workload': alert.workload,
                'severity': alert.severity, 'started_at': alert.started_at.isoformat()}
+    signal = alert.labels.get('alertname') or alert.labels.get('monitor_id', '')
+    if re.fullmatch(r'[A-Za-z0-9_.:-]{1,96}', signal):
+        context['signal'] = signal
     for name, offset in [('current', 0), ('baseline_1h', 1), ('baseline_1d', 24)]:
         shift = timedelta(hours=offset)
         context[name] = [(start - shift).isoformat(), (now - shift).isoformat()]
