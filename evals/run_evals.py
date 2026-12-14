@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
-import os
-import re
 import time
 import uuid
 from pathlib import Path
@@ -21,7 +18,6 @@ from evals.trajectory import (
 )
 
 DEFAULT_JSONL = Path(__file__).with_name("sre-agent-k8s-eval.jsonl")
-SEVERITY = re.compile(r"^\s*\[?(CRITICAL|WARNING|INFO|OK)\b", re.IGNORECASE)
 
 
 def load_examples(path: Path, limit: int | None) -> list[Example]:
@@ -49,28 +45,9 @@ def load_examples(path: Path, limit: int | None) -> list[Example]:
 
 
 def severity_score(outputs, reference_outputs):
-    # Compatibility with the old evaluator's eager judge and bracket-only
-    # parser. Remove the normalization once the shared evaluator handles both.
-    if "OPENAI_API_KEY" not in os.environ:
-        os.environ["OPENAI_API_KEY"] = "unused-in-structured-evals"
-        try:
-            evaluators = importlib.import_module("evals.evaluators")
-        finally:
-            del os.environ["OPENAI_API_KEY"]
-    else:
-        evaluators = importlib.import_module("evals.evaluators")
-    match = SEVERITY.match(reference_outputs.get("expected_response") or "")
-    normalized = {
-        **reference_outputs,
-        "health_report": {"overall_severity": match[1]} if match else None,
-    }
-    if match:
-        normalized["expected_response"] = (
-            f"[{match[1]}] {reference_outputs['expected_response']}"
-        )
-    result = evaluators.severity_accuracy({"outputs": outputs}, {"outputs": normalized})
-    if "key" in result:
-        return result
+    from evals.evaluators import severity_accuracy
+
+    result = severity_accuracy({"outputs": outputs}, {"outputs": reference_outputs})
     return {
         "key": "severity_accuracy",
         "score": result["severity_accuracy"],

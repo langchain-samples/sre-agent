@@ -20,12 +20,11 @@ The scheduler provides pod-health evidence for CrashLoopBackOff, OOMKilled, Imag
 
 `make snapshots` records the isolated scenarios. Capture stores the scheduler's scoped output and the minimal input shape needed to replay its pod classifier, plus the separate audit evidence needed to replay `classify_audit_evidence`. The recording drops free-text events, errors, UIDs, IPs, and out-of-scope resources, and stores pod timestamps relative to capture. Do not substitute a production cluster or add raw manifests, events, or credentials to the public fixtures.
 
-### Run with the gateway
+### Run with a live model
 
 ```bash
 export LLM_PROVIDER=anthropic
-export ANTHROPIC_BASE_URL=https://gateway.smith.langchain.com/anthropic
-export ANTHROPIC_API_KEY="$LANGSMITH_API_KEY"
+export ANTHROPIC_API_KEY=...            # or a gateway key with ANTHROPIC_BASE_URL set
 export ANTHROPIC_MODEL=claude-haiku-4-5-20251001
 export ANTHROPIC_SUBAGENT_MODEL=claude-haiku-4-5-20251001
 E2E_KUBE_CONTEXT=kind-sre-e2e E2E_LLM=1 python -m pytest -q tests/e2e/test_live_agent.py
@@ -36,4 +35,4 @@ The live agent smoke gives the graph short-lived credentials restricted to its f
 
 `python -m evals.run_evals --jsonl path/to/examples.jsonl --limit 3` evaluates local examples with the configured model without uploading. Each row has `inputs.scenario` and `outputs.expected_response`; interactive reference data can also include `outputs.expected_tools`. The bounded target has no Kubernetes tools, so tool coverage is **not scored** here; the live agent smoke checks actual tool execution. Token-based estimated cost uses configurable `--input-usd-million` and `--output-usd-million` rates and is not the provider bill. Missing usage is unscored. The default budget is `$0.02` and 20 seconds per example.
 
-To upload the bundled dataset, set `LANGSMITH_API_KEY` for the intended workspace and run `python evals/create_dataset.py`. Then run `python -m evals.run_evals --dataset sre-agent-k8s-eval --limit 3` to record an experiment. Use the local JSONL mode first to validate scope and spend. CI runs offline and kind checks; the workflow's opt-in manual job is the only job that reads a gateway secret.
+To upload the bundled dataset, set `LANGSMITH_API_KEY` for the intended workspace and run `python evals/create_dataset.py`. Then run `python -m evals.run_evals --dataset sre-agent-k8s-eval --limit 3` to record an experiment. Use the local JSONL mode first to validate scope and spend. CI runs offline and kind checks; the workflow's opt-in manual job is the only job that reads a model secret (`ANTHROPIC_API_KEY`, with optional `ANTHROPIC_BASE_URL` repository variable). The offline job also runs the Postgres-backed tests against a service container.

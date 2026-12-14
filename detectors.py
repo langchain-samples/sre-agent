@@ -13,6 +13,20 @@ from tools.kubernetes_security import audit_containers, uses_latest_image
 
 AUDIT_STARTUP_GRACE_SECONDS = 300
 
+# Reasons only these audits emit. A failed audit read must not close them.
+DETECTOR_REASONS = frozenset({
+    "JobFailed", "CronJobRunFailed", "MissingProbes", "SingleReplica",
+    "PrivilegedContainer", "LatestImageTag", "NoReadyEndpoints",
+    "SelectorMismatch", "PVCPending",
+})
+
+
+def audit_namespaces() -> list[str]:
+    """Explicit namespaces for scheduled audits (``AUDIT_NAMESPACES``); empty disables them."""
+    import os
+
+    return [ns.strip() for ns in os.getenv("AUDIT_NAMESPACES", "").split(",") if ns.strip()]
+
 
 def collect_audit_evidence(namespaces: Iterable[str]) -> list[dict]:
     """Project API objects onto the fields consumed by the audits. API errors propagate."""

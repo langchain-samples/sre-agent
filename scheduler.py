@@ -806,8 +806,17 @@ def run_structured_health_check(db=None) -> tuple["HealthReport", dict]:
     from tools.forecast import forecast_findings
     from tools.observability import Burn, scheduled_burns
 
+    from detectors import audit_namespaces, run_detectors
+
     data = _collect_cluster_data()
     predicted, notes = forecast_findings(data, db)
+    if namespaces := audit_namespaces():
+        try:
+            predicted.extend(run_detectors(namespaces))
+        except Exception as exc:  # keep the check running; see _do_check
+            log.warning("Deterministic audits failed: %s", exc)
+            data["detector_error"] = type(exc).__name__
+            notes.append("Deterministic audits were unavailable this run; their findings stay open.")
     for burn in scheduled_burns():
         if isinstance(burn, Burn):
             notes.append(f"SLO {burn.service}: {burn.level} — {burn.detail}")
@@ -830,6 +839,13 @@ def run_structured_health_check(db=None) -> tuple["HealthReport", dict]:
         findings.sort(key=lambda f: -SEVERITY_RANK[f.severity])
         report = report.model_copy(update={"findings": findings, "overall_severity": findings[0].severity})
     return report, data
+
+
+def _is_detector_finding(fp: str) -> bool:
+    from detectors import DETECTOR_REASONS
+    from monitor_state import _slug
+
+    return fp.rpartition(":")[2] in {_slug(reason) for reason in DETECTOR_REASONS}
 
 
 def annotate_with_history(report, db):
@@ -922,6 +938,9 @@ class MonitoringScheduler:
             # run to re-report everything as new.
             check_no = self._db.next_check_number()
             diff = diff_report(report, self._db.load_tracked_findings(), now)
+            if data.get("detector_error"):
+                # Absence after a failed read is not evidence of recovery.
+                diff.resolved = [r for r in diff.resolved if not _is_detector_finding(r.fingerprint)]
             self._db.apply_diff(diff, now)
             self._correlate_resolutions(diff.resolved)
             capture_findings(diff.new + diff.escalated)
