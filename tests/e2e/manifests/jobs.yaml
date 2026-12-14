@@ -1,0 +1,23 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: workload
+spec:
+  schedule: '* * * * *'
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          terminationGracePeriodSeconds: 1
+          containers:
+          - name: workload
+            image: docker.io/library/python:3.12-alpine
+            command:
+            - python
+            - -c
+            - raise SystemExit(1)

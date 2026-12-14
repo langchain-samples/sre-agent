@@ -1,0 +1,74 @@
+name: SRE agent tests
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+    inputs:
+      live_evals:
+        description: Run three paid structured-health evaluations via the gateway
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sre_agent
+          POSTGRES_PASSWORD: testpw
+          POSTGRES_DB: sre_agent
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U sre_agent" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://sre_agent:testpw@localhost:5432/sre_agent
+      LANGSMITH_TRACING: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-dev.txt
+      - run: pytest -q -m 'not e2e'
+      - run: ruff check detectors.py evals/run_evals.py evals/trajectory.py tests/e2e tests/test_scheduler_detectors.py
+      - run: python -m evals.run_evals --dry-run --limit 3
+  kind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: helm/kind-action@v1.12.0
+        with:
+          cluster_name: sre-e2e
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pytest -q -m e2e tests/e2e/test_kind_detection.py
+        env:
+          E2E_KUBE_CONTEXT: kind-sre-e2e
+  live-evals:
+    if: github.event_name == 'workflow_dispatch' && inputs.live_evals
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m evals.run_evals --limit 3
+        env:
+          LLM_PROVIDER: anthropic
+          ANTHROPIC_MODEL: claude-haiku-4-5-20251001
+          ANTHROPIC_SUBAGENT_MODEL: claude-haiku-4-5-20251001
+          # Optional: route through a proxy or gateway configured as a repository variable.
+          ANTHROPIC_BASE_URL: ${{ vars.ANTHROPIC_BASE_URL }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

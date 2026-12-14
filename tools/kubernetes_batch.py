@@ -29,6 +29,11 @@ def _age(ts) -> str:
     return f"{s // 86400}d"
 
 
+def job_terminal_condition(job) -> str | None:
+    conditions = {c.type: c.status for c in (job.status.conditions or [])}
+    return next((key for key in ("Complete", "Failed") if conditions.get(key) == "True"), None)
+
+
 @tool
 def kubectl_get_jobs(namespace: str = "default") -> str:
     """
@@ -57,10 +62,10 @@ def kubectl_get_jobs(namespace: str = "default") -> str:
             age = _age(j.metadata.creation_timestamp)
 
             # Determine status
-            conditions = {c.type: c.status for c in (s.conditions or [])}
-            if conditions.get("Complete") == "True":
+            terminal = job_terminal_condition(j)
+            if terminal == "Complete":
                 status = "Complete"
-            elif conditions.get("Failed") == "True":
+            elif terminal == "Failed":
                 status = "Failed"
                 failed_jobs.append(f"  {ns}/{name}: {failed} failure(s)")
             elif active > 0:

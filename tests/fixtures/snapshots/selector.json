@@ -1,0 +1,60 @@
+{
+  "audit": [
+    {
+      "kind": "Pod",
+      "latest_image": false,
+      "name": "workload",
+      "namespace": "e2e-selector",
+      "privileged": false
+    },
+    {
+      "kind": "Service",
+      "matched": false,
+      "name": "workload",
+      "namespace": "e2e-selector",
+      "ready_endpoints": false
+    }
+  ],
+  "collected": {
+    "deployments": [],
+    "errors": [],
+    "events": [],
+    "hpas": [],
+    "node_metrics": [],
+    "nodes": [],
+    "pod_metrics": {},
+    "pods": [
+      {
+        "age": "0m",
+        "last_exit_code": null,
+        "last_termination": null,
+        "last_termination_min_ago": null,
+        "name": "workload",
+        "namespace": "e2e-selector",
+        "ready": true,
+        "restarts": 0,
+        "status": "Running"
+      }
+    ],
+    "pvc_usage": {},
+    "unhealthy_pods": []
+  },
+  "namespace": "e2e-selector",
+  "raw_pods": [
+    {
+      "ago": 2,
+      "containers": [
+        {
+          "last_term": null,
+          "ready": true,
+          "restarts": 0,
+          "term": null,
+          "waiting": null
+        }
+      ],
+      "name": "workload",
+      "phase": "Running"
+    }
+  ],
+  "version": 1
+}
