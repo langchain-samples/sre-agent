@@ -76,6 +76,21 @@ class SlackNotifier:
         ]
         return self._post(blocks=blocks, color=color, text=f"{emoji} {title}")
 
+    def send_alert_thread(self, text: str, thread_ts: Optional[str] = None) -> Optional[str]:
+        """Open/reply to an alert thread without interpreting untrusted alert text."""
+        if not self.enabled:
+            return None
+        try:
+            reply = self._client.chat_postMessage(
+                channel=self.channel, text=text[:3500], mrkdwn=False,
+                unfurl_links=False, unfurl_media=False,
+                **({"thread_ts": thread_ts} if thread_ts else {}),
+            )
+            return reply["ts"]
+        except Exception:
+            log.warning("Slack alert thread post failed")
+            return None
+
     def send_structured_report(
         self,
         report,
@@ -84,6 +99,7 @@ class SlackNotifier:
         thread_ts: Optional[str] = None,
         diff=None,
         report_id: Optional[str] = None,
+        finding_groups=None,
     ) -> Optional[str]:
         """Render a typed HealthReport into Slack Block Kit — no text parsing.
 
@@ -168,6 +184,20 @@ class SlackNotifier:
             for f in report.findings:
                 grouped.setdefault((f.severity or "").lower(), []).append(f)
 
+        from integrations.incidents import incident_link
+        from monitor_state import fingerprint
+
+        roots = {id(g.children[0]): g for g in finding_groups or []}
+        children = {id(child) for g in finding_groups or [] for child in g.children[1:]}
+
+        def _finding_line(f, prefix="", indent=""):
+            ns = f" · `{f.namespace}`" if f.namespace else ""
+            link = incident_link(fingerprint(f))
+            suffix = f" · <{link}|Incident>" if link else ""
+            return f"{indent}• {prefix}*{f.title}*{ns} — {f.detail}{suffix}"
+
+        statuses = {id(d.finding): _status_prefix(d) for d in diff.active} if diff is not None else {}
+
         # One attachment per severity group, in priority order.
         for sev in ("critical", "warning", "info"):
             group = grouped.get(sev) or []
@@ -178,9 +208,17 @@ class SlackNotifier:
             lines = []
             for item in group:
                 f = item.finding if diff is not None else item
-                ns = f" · `{f.namespace}`" if f.namespace else ""
-                prefix = _status_prefix(item) if diff is not None else ""
-                lines.append(f"• {prefix}*{f.title}*{ns} — {f.detail}")
+                if id(f) in children:
+                    continue
+                if root := roots.get(id(f)):
+                    lines.append(f"• *{root.cause}* — {len(root.children)} associated findings")
+                    lines.extend(_finding_line(child, statuses.get(id(child), ""), "   ") for child in root.children[:8])
+                    if len(root.children) > 8:
+                        lines.append(f"   … and {len(root.children) - 8} more")
+                else:
+                    lines.append(_finding_line(f, statuses.get(id(f), "")))
+            if not lines:
+                continue
             attachments.append({
                 "color": color,
                 "blocks": [{

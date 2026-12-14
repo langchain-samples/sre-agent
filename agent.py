@@ -26,7 +26,7 @@ from middleware.runbook_guard import RunbookGuard
 from middleware.tool_output import ToolOutputCap
 from middleware.tool_search import AnthropicToolSearch
 from subagents import build_subagents
-from tools import DEFERRED_READ_TOOL_NAMES, READ_TOOLS, WRITE_TOOL_NAMES
+from tools import ALL_WRITE_TOOL_NAMES, DEFERRED_READ_TOOL_NAMES, INTEGRATION_PROMPT_NOTES, READ_TOOLS
 
 # Read-heavy filesystem tools that caused the original runaway-loop cost
 # incident (agent grep/read_file-ing files in a cycle). Capped tightly below.
@@ -130,7 +130,7 @@ def create_sre_agent(
 
         tools.append(make_resolution_memory_tool(db))
     for tool in tools:
-        if getattr(tool, "name", getattr(tool, "__name__", None)) in WRITE_TOOL_NAMES:
+        if getattr(tool, "name", getattr(tool, "__name__", None)) in ALL_WRITE_TOOL_NAMES:
             raise ValueError("The SRE orchestrator cannot be given a Kubernetes write tool")
     backend = build_backend(store)
 
@@ -138,7 +138,7 @@ def create_sre_agent(
         name="sre-agent",
         model=get_main_model(),
         tools=tools,
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=SYSTEM_PROMPT + "\n\n" + INTEGRATION_PROMPT_NOTES,
         subagents=list(build_subagents(lambda: _build_middleware(backend), deep_model=get_deep_model())),
         backend=backend,
         skills=[SKILL_SOURCE],

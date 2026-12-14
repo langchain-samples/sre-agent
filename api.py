@@ -30,6 +30,7 @@ from config import (
     make_agent_config,
 )
 from middleware.tracing import trace_scope
+from integrations.webhooks import mount_alert_webhooks
 from response_text import response_text
 
 load_dotenv()
@@ -853,6 +854,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="SRE Bot", version="1.0.0", lifespan=lifespan)
+mount_alert_webhooks(app, lambda: _agent, lambda: _notifier, lambda: _db)
 # Empty by default. The bundled UI is same-origin so it needs no CORS grant, and
 # a wildcard here let any page read /api/audit through an open port-forward.
 # NOTE: this blocks the browser path only. Anything that can reach the port

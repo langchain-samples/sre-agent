@@ -28,7 +28,8 @@ pytestmark = pytest.mark.skipif(
     not TEST_DSN, reason="TEST_DATABASE_URL not set"
 )
 
-NOW = datetime(2026, 8, 4, 12, 0, tzinfo=timezone.utc)
+# Relative to wall-clock: some reads filter resolved rows against SQL now().
+NOW = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=6)
 
 
 @pytest.fixture(scope="module")

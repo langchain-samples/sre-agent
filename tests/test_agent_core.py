@@ -13,7 +13,7 @@ from config import make_agent_config
 from memory_store import HOT_MEMORY_PATH, MAX_RUNBOOK_BYTES, build_backend
 from monitor_state import StoredFinding
 from schemas import AuditFindings
-from tools import WRITE_TOOL_NAMES, kubectl_patch_configmap
+from tools import ALL_WRITE_TOOL_NAMES, kubectl_patch_configmap
 
 
 class Scripted(FakeMessagesListChatModel):
@@ -111,14 +111,14 @@ def test_write_tools_only_reachable_in_change_executor_with_interrupt(monkeypatc
     specs = list(subagents.build_subagents(lambda: []))
     assert any(s["name"] == "general-purpose" for s in specs)
     for spec in specs:
-        writable = {t.name for t in spec["tools"]} & WRITE_TOOL_NAMES.keys()
+        writable = {t.name for t in spec["tools"]} & ALL_WRITE_TOOL_NAMES
         if spec["name"] == "change-executor":
             assert writable <= subagents._gated_write_tools(spec)
-            assert "kubectl_patch_configmap" in writable
+            assert {"kubectl_patch_configmap", "declare_incident"} <= writable
         else:
             assert not writable
             assert spec["response_format"] is AuditFindings
-    assert not ({tool.name for tool in agent.READ_TOOLS} & WRITE_TOOL_NAMES.keys())
+    assert not ({tool.name for tool in agent.READ_TOOLS} & ALL_WRITE_TOOL_NAMES)
     with pytest.raises(ValueError, match="cannot be given"):
         graph(monkeypatch, [], store=InMemoryStore(), extra_tools=[kubectl_patch_configmap])
 
