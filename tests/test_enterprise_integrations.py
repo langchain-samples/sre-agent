@@ -318,3 +318,45 @@ def test_slack_renders_one_parent_with_children_and_incident_link(monkeypatch):
     assert body.count('2 associated findings') == 1
     assert 'Replica A' in body and 'Replica B' in body
     assert '<https://incidents.example.com/1|Incident>' in body
+
+
+def test_kubelet_forecast_falls_back_to_cluster_scoped_prior_db_snapshot(monkeypatch):
+    import os
+    from uuid import uuid4
+
+    from psycopg.rows import dict_row
+    from psycopg_pool import ConnectionPool
+
+    dsn = os.getenv('TEST_DATABASE_URL')
+    if not dsn:
+        pytest.skip('TEST_DATABASE_URL not set')
+    cluster = f'forecast-test-{uuid4().hex}'
+    now = datetime.now(timezone.utc).timestamp()
+    monkeypatch.setenv('CLUSTER_NAME', cluster)
+    monkeypatch.delenv('PROMETHEUS_URL', raising=False)
+    current = {'shop/disk': {'used_bytes': 50, 'capacity_bytes': 100}}
+    previous = {'shop/disk': {'used_bytes': 30, 'capacity_bytes': 100}}
+    with ConnectionPool(dsn, kwargs={'autocommit': True, 'row_factory': dict_row}) as pool:
+        try:
+            assert forecast._latest_pvc(pool, cluster, previous, now - 3600) == {}
+            assert not forecast._latest_pvc(pool, cluster + '-other', {}, now)
+            findings = list(forecast._volume_forecasts({'pvc_usage': current}, NS(_pool=pool)))
+            assert [(f.namespace, f.resource_name, f.reason) for f in findings] == [('shop', 'disk', 'PVCFillForecast')]
+            assert '2.5h' in findings[0].title
+        finally:
+            with pool.connection() as conn:
+                conn.execute('DELETE FROM forecast_pvc_sample WHERE cluster=%s', (cluster,))
+
+
+def test_forecast_discovery_only_reports_served_legacy_api(monkeypatch):
+    from kubernetes import client
+
+    monkeypatch.setattr(forecast.k8s, 'init_client', lambda: None)
+    fake = NS(get_code=Mock(return_value=NS(major='1', minor='25+')), api_client=object())
+    monkeypatch.setattr(client, 'VersionApi', lambda: fake)
+    monkeypatch.setattr(forecast, 'get_json', lambda api, path, **kw: {
+        'resources': [{'name': 'poddisruptionbudgets'}] if path == '/apis/policy/v1beta1' else [],
+    })
+    results = list(forecast._deprecated())
+    assert [f.resource_name for f in results] == ['policy/v1beta1/poddisruptionbudgets']
+    assert 'not proof of client traffic' in results[0].detail
