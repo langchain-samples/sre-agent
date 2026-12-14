@@ -56,7 +56,7 @@
   "namespace": "e2e-pending",
   "raw_pods": [
     {
-      "ago": 0,
+      "ago": 1.04146,
       "containers": [],
       "name": "workload",
       "phase": "Pending"

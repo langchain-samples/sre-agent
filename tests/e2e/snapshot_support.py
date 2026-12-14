@@ -9,7 +9,7 @@ REPLAY_NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 def capture(cluster, raw_pods, audit, namespace, now):
     def ts(stamp):
-        return round((now - stamp).total_seconds()) if stamp else None
+        return (now - stamp).total_seconds() if stamp else None
 
     def term(state):
         t = state.terminated if state else None
