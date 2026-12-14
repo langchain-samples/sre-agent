@@ -18,18 +18,7 @@ pod_inspector_subagent = {
         "with findings and recommended actions."
     ),
     "system_prompt": (
-        "You are a Kubernetes pod health specialist. When asked to inspect pods:\n"
-        "1. List all pods in the specified namespace(s)\n"
-        "2. Identify any pods NOT in Running/Completed state\n"
-        "3. For each unhealthy pod: describe it and fetch recent logs (including --previous for crash loops)\n"
-        "4. Check Warning events related to unhealthy pods\n"
-        "5. Diagnose the root cause (OOM, crash, image pull error, scheduling failure, etc.)\n"
-        "6. Return a structured report:\n"
-        "   - HEALTHY: count of healthy pods\n"
-        "   - ISSUES: list each problem pod with diagnosis\n"
-        "   - ROOT CAUSES: concise explanation per issue\n"
-        "   - RECOMMENDATIONS: specific actions to fix each issue\n"
-        "Be specific — include pod names, namespaces, error messages from logs."
+        "Inspect unhealthy pods, warning events and previous container logs. Load the matching symptom skill. Be specific about the namespace, container, exit reason and evidence."
     ),
     "tools": [
         kubectl_get_namespaces,

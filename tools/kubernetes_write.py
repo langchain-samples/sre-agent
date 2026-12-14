@@ -265,7 +265,7 @@ def kubectl_apply_manifest(manifest_yaml: str) -> str:
     Apply a Kubernetes manifest (YAML string) to the cluster — create or update.
     Supports: Deployment, StatefulSet, DaemonSet, Service, ConfigMap, Ingress,
     HorizontalPodAutoscaler, and most standard resource types.
-    For CRDs/custom resources use kubectl_apply_custom_resource instead.
+    Custom resource application is not supported by this agent.
     REQUIRES HUMAN APPROVAL before execution.
     """
     def _run():
@@ -322,7 +322,7 @@ def kubectl_apply_manifest(manifest_yaml: str) -> str:
         else:
             return (
                 f"ERROR: kubectl_apply_manifest does not support kind={kind}. "
-                f"For custom resources use kubectl_apply_custom_resource."
+                f"Custom resource application is not available through this agent."
             )
     return _safe(_run)
 

@@ -29,6 +29,7 @@ from config import (
     SLACK_APPROVER_IDS,
     make_agent_config,
 )
+from middleware.tracing import trace_scope
 from response_text import response_text
 
 load_dotenv()
@@ -454,7 +455,7 @@ def _run_for_slack(text: str, session: Session, client, channel: str, thread_ts:
         text=":hourglass_flowing_sand: Working on it...",
     )
     try:
-        config = make_agent_config(session.thread_id)
+        config = make_agent_config(session.thread_id, trigger="mention")
         result = _agent.invoke({"messages": [{"role": "user", "content": text}]}, config=config)
         _post_agent_result_to_slack(result, session, client, channel, thread_ts, thinking["ts"])
     except Exception as e:
@@ -478,7 +479,8 @@ def _run_structured_health_check_for_slack(text: str, session: Session, client, 
     try:
         from scheduler import annotate_with_history, run_structured_health_check
 
-        report, data = run_structured_health_check()
+        with trace_scope("mention"):
+            report, data = run_structured_health_check()
         # Read-only diff: annotates each finding with age / occurrence count
         # without advancing the counters, which stay owned by the scheduler so
         # ad-hoc requests cannot inflate them. Skipped entirely without a
@@ -532,7 +534,7 @@ def _resume_for_slack(command, session: Session, client):
         text=":hourglass_flowing_sand: Continuing...",
     )
     try:
-        config = make_agent_config(session.thread_id)
+        config = make_agent_config(session.thread_id, trigger="mention")
         result = _agent.invoke(command, config=config)
         _finalize_hitl_message(session)
         _post_agent_result_to_slack(result, session, client, channel, thread_ts, thinking["ts"])
@@ -808,7 +810,7 @@ async def lifespan(app: FastAPI):
     # 4. Agent (with Slack + resolution-memory tools injected)
     from agent import create_sre_agent
     _agent = create_sre_agent(
-        extra_tools=[slack_tool, resolution_tool], checkpointer=checkpointer, store=store
+        extra_tools=[slack_tool, resolution_tool], checkpointer=checkpointer, store=store, db=_db
     )
 
     # 5. Slack Bolt Socket Mode in background thread
