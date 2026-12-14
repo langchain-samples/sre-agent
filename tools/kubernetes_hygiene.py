@@ -152,6 +152,10 @@ def kubectl_get_limit_ranges(namespace: str = "default") -> str:
     return _safe(_run)
 
 
+def selector_matches(labels, selector) -> bool:
+    return bool(selector) and all((labels or {}).get(k) == v for k, v in selector.items())
+
+
 @tool
 def kubectl_audit_selector_mismatch(namespace: str = "default") -> str:
     """
@@ -182,9 +186,7 @@ def kubectl_audit_selector_mismatch(namespace: str = "default") -> str:
             # Get pods in the same namespace
             pods = core_v1().list_namespaced_pod(ns).items
             match = any(
-                all(pod.metadata.labels.get(k) == v for k, v in selector.items())
-                for pod in pods
-                if pod.metadata.labels
+                selector_matches(pod.metadata.labels, selector) for pod in pods
             )
             if not match:
                 mismatches.append(f"  {ns}/{name}: selector={selector}")
