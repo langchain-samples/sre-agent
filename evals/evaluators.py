@@ -6,9 +6,11 @@ Three evaluators:
 3. response_quality    — LLM as Judge: is the response specific, actionable, and correct?
 """
 from __future__ import annotations
+import json
 import re
+from functools import lru_cache
 from pydantic import BaseModel, Field
-from langchain_openai import ChatOpenAI
+from monitor_state import SEVERITY_RANK
 
 
 # ---------------------------------------------------------------------------
@@ -16,26 +18,61 @@ from langchain_openai import ChatOpenAI
 # ---------------------------------------------------------------------------
 
 _SEVERITY_PATTERN = re.compile(
-    r"\[(CRITICAL|WARNING|INFO|OK)\]", re.IGNORECASE
+    r"\[(CRITICAL|WARNING|INFO|OK)\]|^\s*(?:[>*#-]\s*)*(CRITICAL|WARNING|INFO|OK):",
+    re.IGNORECASE | re.MULTILINE,
 )
 
+
+def _structured(output):
+    if isinstance(output, str):
+        try:
+            output = json.loads(output)
+        except (TypeError, ValueError):
+            return None
+    if hasattr(output, "model_dump"):
+        output = output.model_dump(mode="json")
+    if isinstance(output, list):
+        if all(isinstance(f, dict) and f.get("severity") in SEVERITY_RANK for f in output):
+            return {"findings": output}
+        return None
+    if not isinstance(output, dict):
+        return None
+    if "overall_severity" in output or "findings" in output:
+        return output
+    for key in ("structured_response", "health_report", "audit_findings", "response"):
+        found = _structured(output.get(key))
+        if found is not None:
+            return found
+    return None
+
+
 def _extract_severity(output) -> str | None:
-    """Pull a severity out of an output.
+    """Prefer typed severity, then structured findings, then legacy text."""
+    structured = _structured(output)
+    if structured is not None:
+        severity = structured.get("overall_severity")
+        if severity in {*SEVERITY_RANK, "ok"}:
+            return severity.upper()
+        findings = structured.get("findings")
+        if isinstance(findings, list):
+            severities = [f.get("severity") for f in findings if isinstance(f, dict)]
+            valid = [s for s in severities if s in SEVERITY_RANK]
+            if valid:
+                return max(valid, key=SEVERITY_RANK.__getitem__).upper()
+            if not findings:
+                return "OK"
+    text = output.get("expected_response", output.get("response", "")) if isinstance(output, dict) else output
+    match = _SEVERITY_PATTERN.search(text if isinstance(text, str) else "")
+    return next((group.upper() for group in match.groups() if group), None) if match else None
 
-    Prefers a structured `overall_severity` field (from schemas.HealthReport);
-    falls back to regex on `[CRITICAL]`-style markers in free text.
-    """
-    # Structured output: a HealthReport-shaped dict (possibly nested under a key).
+
+def _judge_response(output) -> str:
+    structured = _structured(output)
+    if structured is not None:
+        return json.dumps(structured, ensure_ascii=False)
     if isinstance(output, dict):
-        for candidate in (output, output.get("response"), output.get("health_report")):
-            if isinstance(candidate, dict) and candidate.get("overall_severity"):
-                return str(candidate["overall_severity"]).upper()
-        text = output.get("expected_response", "")
-    else:
-        text = output or ""
-
-    m = _SEVERITY_PATTERN.search(text if isinstance(text, str) else str(text))
-    return m.group(1).upper() if m else None
+        return str(output.get("expected_response", output.get("response", "")))
+    return str(output or "")
 
 
 def severity_accuracy(run, example):
@@ -75,7 +112,8 @@ def tool_coverage(run, example):
     Uses set-based overlap (order-agnostic) so partial credit is awarded.
     Returns a float in [0, 1].
     """
-    actual_traj = run["outputs"].get("expected_trajectory", [])
+    output = run["outputs"]
+    actual_traj = output.get("tool_trajectory", output.get("expected_trajectory", []))
     expected_traj = example["outputs"].get("expected_trajectory", [])
 
     if not expected_traj:
@@ -116,7 +154,15 @@ class QualityGrade(BaseModel):
     correct_diagnosis: bool = Field(description="True if the root cause identified matches the expected response")
 
 
-_judge = ChatOpenAI(model="gpt-4o-mini", temperature=0).with_structured_output(QualityGrade)
+@lru_cache(maxsize=1)
+def _judge():
+    from langchain.chat_models import init_chat_model
+    from llm import get_subagent_model
+
+    model = get_subagent_model()
+    if isinstance(model, str):
+        model = init_chat_model(model, temperature=0)
+    return model.with_structured_output(QualityGrade)
 
 _QUALITY_PROMPT = """\
 You are evaluating an SRE agent's response to a Kubernetes incident or health-check query.
@@ -139,20 +185,15 @@ Evaluate and return structured output."""
 
 async def response_quality(run, example):
     """LLM-as-Judge: rate the response on specificity, actionability, and correctness."""
-    agent_text = run["outputs"].get("expected_response", "")
-    expected_text = example["outputs"].get("expected_response", "")
-
+    agent_text = _judge_response(run["outputs"])
+    expected_text = _judge_response(example["outputs"])
     prompt = _QUALITY_PROMPT.format(expected=expected_text, actual=agent_text)
-    grade: QualityGrade = await _judge.ainvoke([{"role": "user", "content": prompt}])
-
-    normalized = (grade["score"] - 1) / 4  # map 1-5 → 0.0-1.0
-
+    grade: QualityGrade = await _judge().ainvoke([{"role": "user", "content": prompt}])
+    normalized = (grade.score - 1) / 4
     return {
         "response_quality": round(normalized, 3),
         "comment": (
-            f"score={grade['score']}/5 | "
-            f"specific={grade['specific']}, actionable={grade['actionable']}, "
-            f"correct_diagnosis={grade['correct_diagnosis']} | "
-            f"{grade['reasoning']}"
+            f"score={grade.score}/5 | specific={grade.specific}, actionable={grade.actionable}, "
+            f"correct_diagnosis={grade.correct_diagnosis} | {grade.reasoning}"
         ),
     }

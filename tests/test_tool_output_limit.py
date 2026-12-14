@@ -1,98 +1,39 @@
-"""Tests for the per-tool-result size cap.
-
-Context reached 632,740 tokens against a 200,000 ceiling while every existing
-limit was satisfied, because every one of them counts calls rather than bytes:
-TOOL_CALL_RUN_LIMIT of 80 times roughly 8k tokens per result is 640k. These tests
-cover the cap that bounds per-step growth, and specifically that the model is told
-content was elided rather than being silently handed a truncated result.
-"""
-from __future__ import annotations
-
+"""Large responses are searchable in thread scratch, with a byte backstop."""
 from types import SimpleNamespace
 
-import pytest
-from langchain_core.messages import ToolMessage
+from langgraph.store.memory import InMemoryStore
 
-from agent import truncate_tool_output
-from config import TOOL_OUTPUT_MAX_CHARS
-
-
-def call_with(content, tool_name="kubectl_get_pod_logs"):
-    """Drive the middleware with a stubbed handler returning `content`."""
-    request = SimpleNamespace(tool_name=tool_name,
-                             tool=SimpleNamespace(name=tool_name))
-    handler = lambda req: ToolMessage(content=content, tool_call_id="tc-1")
-    # wrap_tool_call returns an AgentMiddleware; the hook is wrap_tool_call.
-    return truncate_tool_output.wrap_tool_call(request, handler)
+from middleware.tool_output import MAX_TOOL_OUTPUT_BYTES, cap_text
+from test_agent_core import call, graph, invoke, tool_results
+from tools import kubernetes_read
 
 
-def test_small_output_passes_through_untouched():
-    out = call_with("all good")
-    assert out.content == "all good"
+def test_100k_log_survives_and_is_offloaded(monkeypatch):
+    log = "old diagnostic line\n" * 5100 + "NEWEST_LINE_STARTUP_FAILURE\n"
+    assert 100_000 < len(log) < MAX_TOOL_OUTPUT_BYTES
+    monkeypatch.setattr(kubernetes_read, "core_v1", lambda: SimpleNamespace(read_namespaced_pod_log=lambda **_: log))
+    app = graph(monkeypatch, [
+        call("kubectl_get_pod_logs", {"pod_name": "test", "tail_lines": 5101}, "logs"),
+        call("grep", {"pattern": "NEWEST_LINE_STARTUP_FAILURE", "path": "/large_tool_results/", "output_mode": "content"}, "grep"),
+    ], store=InMemoryStore())
+    pointer, matches = tool_results(invoke(app))
+    assert "/large_tool_results/" in pointer.text
+    assert "TRUNCATED" not in pointer.text
+    assert "NEWEST_LINE_STARTUP_FAILURE" in matches.text
 
 
-def test_output_exactly_at_the_limit_is_not_truncated():
-    payload = "x" * TOOL_OUTPUT_MAX_CHARS
-    assert call_with(payload).content == payload
+def test_hard_byte_cap_keeps_newest_utf8_log_lines(monkeypatch):
+    huge = "☃ " * MAX_TOOL_OUTPUT_BYTES + "\nNEWEST FAILURE\n"
+    monkeypatch.setattr(kubernetes_read, "core_v1", lambda: SimpleNamespace(read_namespaced_pod_log=lambda **_: huge))
+    capped = kubernetes_read.kubectl_get_pod_logs.invoke({"pod_name": "test"})
+    assert len(capped.encode()) <= MAX_TOOL_OUTPUT_BYTES
+    assert capped.startswith("[TRUNCATED:")
+    assert capped.endswith("NEWEST FAILURE\n")
+    assert "�" not in capped
 
 
-def test_oversized_output_is_truncated():
-    payload = "y" * (TOOL_OUTPUT_MAX_CHARS + 50_000)
-    out = call_with(payload).content
-    assert len(out) < len(payload)
-    assert out.startswith("y" * 100)
-
-
-def test_truncation_tells_the_model_what_happened():
-    """Silently dropping the tail is worse than the overflow it prevents."""
-    payload = "z" * (TOOL_OUTPUT_MAX_CHARS + 12_345)
-    out = call_with(payload).content
-    assert "[TRUNCATED:" in out
-    assert "kubectl_get_pod_logs" in out
-    assert f"{len(payload):,}" in out          # original size stated
-    assert f"{12_345:,}" in out                # dropped amount stated
-    assert "Narrow the request" in out         # actionable next step
-
-
-# deepagents triggers summarization at 170k against a 200k ceiling, so a single
-# step has ~30k tokens of headroom. That is the number the cap has to respect:
-# summarization collapses history *between* steps but cannot stop one step from
-# overshooting, which is exactly how the 632k prompt happened.
-SUMMARIZATION_HEADROOM_TOKENS = 30_000
-
-
-def test_one_parallel_step_fits_inside_the_summarization_headroom():
-    per_call_tokens = TOOL_OUTPUT_MAX_CHARS // 4
-    for parallel_calls in (4, 8):
-        step = parallel_calls * per_call_tokens
-        assert step < SUMMARIZATION_HEADROOM_TOKENS, (
-            f"{parallel_calls} capped results is ~{step:,} tokens, which exceeds "
-            f"the ~{SUMMARIZATION_HEADROOM_TOKENS:,} available before the ceiling")
-
-
-def test_the_largest_output_we_actually_saw_would_be_truncated():
-    """20,451 chars from kubectl_get_pod_logs, the biggest in the failing trace."""
-    out = call_with("L" * 20_451).content
-    assert "[TRUNCATED:" in out
-    assert len(out) < 20_451 + 400
-
-
-def test_non_string_content_is_left_alone():
-    request = SimpleNamespace(tool_name="t", tool=SimpleNamespace(name="t"))
-    blocks = [{"type": "text", "text": "structured"}]
-    handler = lambda req: ToolMessage(content=blocks, tool_call_id="tc-2")
-    assert truncate_tool_output.wrap_tool_call(request, handler).content == blocks
-
-
-def test_missing_tool_name_does_not_raise():
-    request = SimpleNamespace()
-    payload = "q" * (TOOL_OUTPUT_MAX_CHARS + 10)
-    handler = lambda req: ToolMessage(content=payload, tool_call_id="tc-3")
-    out = truncate_tool_output.wrap_tool_call(request, handler).content
-    assert "[TRUNCATED:" in out
-
-
-def test_middleware_is_registered_first():
-    """It must wrap every tool call, so it goes at the head of the stack."""
-    import agent
-    assert type(agent._build_middleware()[0]).__name__ == "truncate_tool_output"
+def test_non_log_cap_keeps_front():
+    capped = cap_text("first\n" + "x" * MAX_TOOL_OUTPUT_BYTES + "last", name="get_pods", tail=False)
+    assert len(capped.encode()) <= MAX_TOOL_OUTPUT_BYTES
+    assert capped.startswith("first\n") and "[TRUNCATED:" in capped
+    assert cap_text("small", name="get_pods", tail=False) == "small"

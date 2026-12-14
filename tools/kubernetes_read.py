@@ -4,6 +4,7 @@ import traceback
 from datetime import datetime, timezone
 from typing import Optional
 from langchain.tools import tool
+from middleware.tool_output import cap_text
 from kubernetes.client.rest import ApiException
 from .k8s_client import core_v1, apps_v1, autoscaling_v2, networking_v1, custom_objects, apiextensions_v1
 
@@ -186,7 +187,7 @@ def kubectl_get_pod_logs(
         if container:
             kwargs["container"] = container
         logs = core_v1().read_namespaced_pod_log(**kwargs)
-        return logs or "(no logs)"
+        return cap_text(logs or "(no logs)", name="kubectl_get_pod_logs", tail=True)
     return _safe(_run)
 
 

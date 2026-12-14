@@ -22,7 +22,7 @@ def validate_provider_credentials() -> None:
         )
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=3)
 def _build_model(model_id: str):
     """Return a configured model for the selected provider.
 
@@ -43,6 +43,12 @@ def get_main_model():
 
 def get_subagent_model():
     return _build_model(SUBAGENT_MODEL_ID)
+
+
+def get_deep_model():
+    """Return the opt-in deep-investigation tier; absent means no such agent."""
+    model_id = os.getenv(f"{LLM_PROVIDER.upper()}_DEEP_MODEL", "").strip()
+    return _build_model(model_id) if model_id else None
 
 
 def request_health_report(schema: dict, system: str, user: str):

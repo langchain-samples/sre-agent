@@ -78,3 +78,11 @@ class HealthReport(BaseModel):
     @property
     def has_issues(self) -> bool:
         return self.overall_severity in ("critical", "warning")
+
+
+class AuditFindings(BaseModel):
+    """Typed response from a read-only specialist, including partial audits."""
+
+    findings: list[Finding] = Field(description="Evidence-based findings, most severe first; empty if none observed.")
+    summary: str = Field(description="Brief conclusions and any checks that failed or lacked evidence.")
+    recommended_actions: list[str] = Field(description="Ordered recommendations, not changes already made.")
