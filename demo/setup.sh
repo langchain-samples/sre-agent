@@ -9,6 +9,15 @@ ADMIN="kind-$CLUSTER"
 OUT=.demo
 mkdir -p "$OUT"
 
+missing=()
+for tool in docker kind kubectl; do command -v "$tool" >/dev/null || missing+=("$tool"); done
+if [ ${#missing[@]} -gt 0 ]; then
+  echo "Missing: ${missing[*]}. On macOS: brew install kind kubectl, and install Docker Desktop." >&2
+  exit 1
+fi
+docker info >/dev/null 2>&1 || { echo "Docker is not running. Start Docker Desktop and try again." >&2; exit 1; }
+"${PYTHON:-python}" -c "import yaml" 2>/dev/null || { echo "Python dependencies are missing. Run: pip install -r requirements.txt" >&2; exit 1; }
+
 kind get clusters | grep -qx "$CLUSTER" || kind create cluster --name "$CLUSTER" --wait 120s
 k() { kubectl --context "$ADMIN" "$@"; }
 
