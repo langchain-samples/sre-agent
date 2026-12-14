@@ -77,8 +77,6 @@ python main.py        # CLI mode
 python api.py         # API + web UI at http://localhost:8080
 ```
 
-To try it on a throwaway kind cluster first, see [`demo/README.md`](demo/README.md).
-
 ### Environment variables
 
 | Variable | Required | Description |

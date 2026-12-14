@@ -1,7 +1,7 @@
 PYTHON ?= python
 EVAL_ARGS ?=
 
-.PHONY: test e2e-up e2e e2e-down evals evals-live snapshots demo demo-run demo-down
+.PHONY: test e2e-up e2e e2e-down evals evals-live snapshots
 
 test:
 	$(PYTHON) -m pytest -q -m 'not e2e'
@@ -23,12 +23,3 @@ evals-live:
 
 snapshots:
 	PYTHON=$(PYTHON) bash scripts/record_snapshots.sh
-
-demo:
-	PYTHON=$(PYTHON) bash demo/setup.sh
-
-demo-run:
-	$(PYTHON) demo/run.py $(DEMO_ARGS)
-
-demo-down:
-	bash demo/down.sh
