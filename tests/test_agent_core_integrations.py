@@ -40,7 +40,7 @@ def test_deep_model_opt_in(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_DEEP_MODEL", "claude-opus-4-6")
     deep_model = llm.get_deep_model()
     assert deep_model == "anthropic:claude-opus-4-6"
-    deep = next(s for s in build_subagents(lambda: [], deep_model=deep_model) if s["name"] == "deep-investigator")
+    deep = next(s for s in build_subagents(lambda name: [], deep_model=deep_model) if s["name"] == "deep-investigator")
     assert deep["model"] == deep_model
     assert not {t.name for t in deep["tools"]} & WRITE_TOOL_NAMES.keys()
     monkeypatch.setattr(llm, "LLM_PROVIDER", "openai")

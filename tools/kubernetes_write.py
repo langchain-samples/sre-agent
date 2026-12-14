@@ -1,13 +1,248 @@
 """Write Kubernetes tools — ALL require human approval via HITL before execution."""
 from __future__ import annotations
+import copy
+import difflib
+import hashlib
 import json
 import os
 import traceback
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 import yaml
 from langchain.tools import tool
 from kubernetes.client.rest import ApiException
 from kubernetes import client as k8s_client
 from .k8s_client import core_v1, apps_v1, autoscaling_v2, networking_v1, custom_objects, apiextensions_v1
+
+
+_REQUEST_TIMEOUT = (3, 8)
+_RESTART_ANNOTATION = "kubectl.kubernetes.io/restartedAt"
+
+
+@dataclass
+class _MutationContext:
+    dry_run: bool
+    expected: list[dict] = field(default_factory=list)
+    changes: list[dict] = field(default_factory=list)
+
+
+_ACTIVE: ContextVar[_MutationContext | None] = ContextVar("k8s_mutation_context", default=None)
+
+
+def _serialize(obj) -> dict:
+    return k8s_client.ApiClient().sanitize_for_serialization(obj) if obj is not None else {}
+
+
+def _json(data) -> str:
+    return json.dumps(data, sort_keys=True, separators=(",", ":"))
+
+
+def _intent(obj) -> dict:
+    """Remove status/controller bookkeeping; compare substantive desired state."""
+    data = copy.deepcopy(_serialize(obj))
+    data.pop("status", None)
+    meta = data.get("metadata", {})
+    for key in ("managedFields", "resourceVersion", "creationTimestamp", "generation", "selfLink"):
+        meta.pop(key, None)
+    meta.get("annotations", {}).pop("deployment.kubernetes.io/revision", None)
+    return data
+
+
+def _presentation(data: dict) -> dict:
+    """Show changed fields without publishing opaque payloads or credentials."""
+    def redact(value):
+        if isinstance(value, dict):
+            return {k: ("<redacted>" if k in {
+                "data", "binaryData", "stringData", "annotations", "env", "envFrom", "args", "command", "uid",
+            } else redact(v)) for k, v in value.items()}
+        if isinstance(value, list):
+            return [redact(v) for v in value]
+        return value
+    return redact(data)
+
+
+def _controller(obj, kind: str):
+    return next((ref for ref in obj.metadata.owner_references or [] if ref.controller and ref.kind == kind), None)
+
+
+def _pod_owner(obj, namespace: str):
+    ref = _controller(obj, "ReplicaSet")
+    if not ref:
+        return None
+    replica_set = apps_v1().read_namespaced_replica_set(ref.name, namespace, _request_timeout=_REQUEST_TIMEOUT)
+    if replica_set.metadata.uid != ref.uid:
+        return None
+    ref = _controller(replica_set, "Deployment")
+    if not ref:
+        return None
+    deploy = apps_v1().read_namespaced_deployment(ref.name, namespace, _request_timeout=_REQUEST_TIMEOUT)
+    if deploy.metadata.uid != ref.uid:
+        return None
+    # Use the smaller of desired and available counts. A degraded rollout must
+    # not lose more pods just because its desired replica count is large.
+    return [ref.uid, min(deploy.spec.replicas or 0, deploy.status.available_replicas or 0)]
+
+
+def _mutation_details(method, args):
+    parts = method.__name__.split("_", 2)
+    verb, scope = parts[:2]
+    kind = parts[2] if len(parts) == 3 else scope
+    if len(parts) == 2:
+        scope = "cluster"
+    if kind == "custom_object":
+        raise ValueError("custom resources have no safe mutation plan")
+    if scope == "namespaced":
+        if verb == "create":
+            namespace, body = args
+            name = body["metadata"]["name"]
+        else:
+            name, namespace = args[:2]
+        read_args = (name, namespace)
+    else:
+        namespace, name, read_args = "", args[0], (args[0],)
+    reader = getattr(method.__self__, f"read_{scope}_{kind}" if scope == "namespaced" else f"read_{kind}")
+    return verb, kind, namespace, name, reader, read_args
+
+
+def _replica_delta(kind, before, after) -> int:
+    if kind == "horizontal_pod_autoscaler":
+        old, new = before.get("spec", {}), after.get("spec", {})
+        return max((abs(new.get(k, 1) - old.get(k, 0)) for k in ("minReplicas", "maxReplicas")), default=0)
+    if kind not in {"deployment", "deployment_scale", "stateful_set"}:
+        return 0
+    return abs(after.get("spec", {}).get("replicas", 0) - before.get("spec", {}).get("replicas", 0))
+
+
+def _mutate(method, *args, **kwargs):
+    active = _ACTIVE.get()
+    if active is None:
+        return method(*args, **kwargs)
+    verb, kind, namespace, name, reader, read_args = _mutation_details(method, args)
+    target = [verb, kind, namespace, name]
+    try:
+        obj = reader(*read_args, _request_timeout=_REQUEST_TIMEOUT)
+    except ApiException as exc:
+        if exc.status != 404:
+            raise
+        obj = None
+    if verb == "create" and obj is not None:
+        # Apply tries create then patch, but no speculative live create is sent.
+        raise ApiException(status=409, reason="resource already exists")
+    if verb != "create" and obj is None:
+        raise ValueError("target no longer exists")
+    before = _intent(obj)
+    before_hash = hashlib.sha256(_json(before).encode()).hexdigest()
+    pod_delete = verb == "delete" and kind == "pod"
+    owner = _pod_owner(obj, namespace) if pod_delete else None
+    if not active.dry_run:
+        previous = active.expected[len(active.changes)]
+        if previous["target"] != target or previous["before_hash"] != before_hash or previous.get("deployment_owner") != owner:
+            raise ValueError("live target changed after preview; re-propose the action")
+    if verb == "patch":
+        body = copy.deepcopy(args[-1])
+        body.setdefault("metadata", {})["resourceVersion"] = obj.metadata.resource_version
+        args = (*args[:-1], body)
+    elif verb == "delete":
+        kwargs["body"] = copy.deepcopy(kwargs["body"])
+        kwargs["body"].preconditions = k8s_client.V1Preconditions(
+            uid=obj.metadata.uid, resource_version=obj.metadata.resource_version,
+        )
+    if active.dry_run:
+        kwargs["dry_run"] = "All"
+        if verb == "delete":
+            # When DeleteOptions is present, the apiserver reads dryRun from
+            # that body; a query parameter alone does not prevent deletion.
+            kwargs["body"].dry_run = ["All"]
+    result = method(*args, **kwargs, _request_timeout=_REQUEST_TIMEOUT)
+    if not active.dry_run:
+        previous["applied_hash"] = hashlib.sha256(_json(_intent(result)).encode()).hexdigest()
+        active.changes.append(previous)
+        return result
+    after = {} if verb == "delete" else _intent(result)
+    # A restart timestamp is recomputed during live execution. Preserve its
+    # presence, but not the exact preview timestamp, in the approval signature.
+    if verb == "patch":
+        marker = args[-1].get("spec", {}).get("template", {}).get("metadata", {}).get("annotations", {})
+        if _RESTART_ANNOTATION in marker and marker[_RESTART_ANNOTATION] is not None:
+            annotations = after.get("spec", {}).get("template", {}).get("metadata", {}).get("annotations", {})
+            if _RESTART_ANNOTATION in annotations:
+                annotations[_RESTART_ANNOTATION] = "<execution time>"
+    if verb == "create":
+        after.get("metadata", {}).pop("uid", None)
+    diff = "\n".join(difflib.unified_diff(
+        json.dumps(_presentation(before), indent=2, sort_keys=True).splitlines(),
+        json.dumps(_presentation(after), indent=2, sort_keys=True).splitlines(),
+        fromfile="before", tofile="server dry-run", n=1,
+    ))
+    if not diff:
+        diff = "No visible field changes (redacted fields or no-op)."
+    active.changes.append({
+        "target": target, "before_hash": before_hash,
+        "after_hash": hashlib.sha256(_json(after).encode()).hexdigest(),
+        "diff": diff if len(diff) <= 1400 else diff[:1400] + "\n[diff truncated]", "replicas_delta": _replica_delta(kind, before, after),
+        "deleted_pod": pod_delete, "deployment_owner": owner,
+        "scales_to_zero": (kind in {"deployment", "deployment_scale", "stateful_set"} and verb != "delete"
+                           and after.get("spec", {}).get("replicas") == 0
+                           and (kind == "deployment_scale" or before.get("spec", {}).get("replicas") != 0)),
+        "rollback": _rollback(verb, kind, namespace, name, before, obj, args),
+    })
+    return result
+
+
+def _rollback(verb, kind, ns, name, before, obj, args) -> dict:
+    if verb == "create":
+        return {"summary": "Review removal of the newly created resource; creation may have external effects."}
+    if verb == "delete":
+        return {"summary": "Delete cannot be undone; inspect its controller and restore from source control if needed."}
+    if kind == "deployment_scale":
+        replicas = before["spec"]["replicas"]
+        return {"summary": f"Restore {name} to {replicas} replicas", "tool": "kubectl_scale_deployment",
+                "args": {"deployment_name": name, "namespace": ns, "replicas": replicas}}
+    if kind == "node":
+        was_cordoned = before.get("spec", {}).get("unschedulable", False)
+        return {"summary": f"Restore original cordon state ({was_cordoned})", "tool": (
+                    "kubectl_cordon_node" if was_cordoned else "kubectl_uncordon_node"
+                ), "args": {"node_name": name}}
+    if kind == "deployment":
+        annotations = ((before.get("spec", {}).get("template", {}).get("metadata", {})).get("annotations") or {})
+        patch_annotations = args[-1].get("spec", {}).get("template", {}).get("metadata", {}).get("annotations", {})
+        if _RESTART_ANNOTATION in patch_annotations:
+            return {"summary": "Restore the previous restart annotation (triggers another rollout; cannot undo terminated pods)",
+                    "tool": "kubectl_restore_restart_annotation", "args": {
+                        "deployment_name": name, "namespace": ns, "annotation": annotations.get(_RESTART_ANNOTATION),
+                    }}
+        revision = (obj.metadata.annotations or {}).get("deployment.kubernetes.io/revision", "unknown")
+        return {"summary": f"Review previous deployment revision {revision} and restore the desired template from source control."}
+    if kind == "persistent_volume_claim":
+        return {"summary": "PVC growth cannot be undone in place. Review backup and replacement volume."}
+    return {"summary": "Restore previous configuration from source control after checking live state."}
+
+
+def preview_write(tool, args: dict) -> list[dict]:
+    """Invoke the same tool against apiserver dry-run; never fall back to live."""
+    context = _MutationContext(dry_run=True)
+    token = _ACTIVE.set(context)
+    try:
+        result = tool.invoke(args)
+        if not mutation_succeeded(result) or not context.changes:
+            raise ValueError("server dry-run failed or produced no mutation")
+        return context.changes
+    finally:
+        _ACTIVE.reset(token)
+
+
+def mutation_succeeded(result) -> bool:
+    return isinstance(result, str) and not result.startswith(("ERROR", "REFUSED")) and "✗" not in result
+
+
+def run_guarded(run, changes):
+    context = _MutationContext(dry_run=False, expected=changes)
+    token = _ACTIVE.set(context)
+    try:
+        result = run()
+        return result, len(context.changes) == len(changes)
+    finally:
+        _ACTIVE.reset(token)
 
 
 def _safe(fn):
@@ -31,7 +266,7 @@ def kubectl_scale_deployment(
     """
     def _run():
         patch = {"spec": {"replicas": replicas}}
-        apps_v1().patch_namespaced_deployment_scale(
+        _mutate(apps_v1().patch_namespaced_deployment_scale,
             deployment_name, namespace, patch
         )
         return f"Scaled {deployment_name} in {namespace} to {replicas} replicas."
@@ -78,7 +313,7 @@ def kubectl_patch_resource_limits(
                 }
             }
         }
-        apps_v1().patch_namespaced_deployment(deployment_name, namespace, patch)
+        _mutate(apps_v1().patch_namespaced_deployment, deployment_name, namespace, patch)
         return f"Patched resources on {container_name} in {deployment_name}/{namespace}: {resources}"
     return _safe(_run)
 
@@ -138,7 +373,7 @@ def kubectl_patch_hpa(
             patch["spec"]["metrics"] = merged
         if not patch["spec"]:
             return "ERROR: at least one HPA field must be specified"
-        autoscaling_v2().patch_namespaced_horizontal_pod_autoscaler(hpa_name, namespace, patch)
+        _mutate(autoscaling_v2().patch_namespaced_horizontal_pod_autoscaler, hpa_name, namespace, patch)
         changed = [k for k in ("minReplicas", "maxReplicas", "metrics") if k in patch["spec"]]
         return f"Patched HPA {hpa_name}/{namespace}: updated {', '.join(changed)}"
     return _safe(_run)
@@ -155,7 +390,7 @@ def kubectl_delete_pod(pod_name: str, namespace: str, force: bool = False) -> st
         body = k8s_client.V1DeleteOptions()
         if force:
             body.grace_period_seconds = 0
-        core_v1().delete_namespaced_pod(pod_name, namespace, body=body)
+        _mutate(core_v1().delete_namespaced_pod, pod_name, namespace, body=body)
         return f"Deleted pod {pod_name} in {namespace}."
     return _safe(_run)
 
@@ -246,7 +481,7 @@ def kubectl_resize_pvc(
 
         # Patch only the storage request. Built explicitly so no other spec field
         # can be touched, even if extra keys were supplied upstream.
-        core_v1().patch_namespaced_persistent_volume_claim(
+        _mutate(core_v1().patch_namespaced_persistent_volume_claim,
             pvc_name, namespace,
             {"spec": {"resources": {"requests": {"storage": new_size}}}},
         )
@@ -276,11 +511,11 @@ def kubectl_apply_manifest(manifest_yaml: str) -> str:
 
         def _create_or_patch(create_fn, patch_fn, *patch_args):
             try:
-                create_fn(namespace, doc)
+                _mutate(create_fn, namespace, doc)
                 return f"Created {kind} {name} in {namespace}"
             except ApiException as e:
                 if e.status == 409:
-                    patch_fn(*patch_args, namespace, doc)
+                    _mutate(patch_fn, *patch_args, namespace, doc)
                     return f"Updated {kind} {name} in {namespace}"
                 raise
 
@@ -335,7 +570,7 @@ def kubectl_cordon_node(node_name: str) -> str:
     """
     def _run():
         patch = {"spec": {"unschedulable": True}}
-        core_v1().patch_node(node_name, patch)
+        _mutate(core_v1().patch_node, node_name, patch)
         return f"Cordoned node {node_name}."
     return _safe(_run)
 
@@ -348,7 +583,7 @@ def kubectl_uncordon_node(node_name: str) -> str:
     """
     def _run():
         patch = {"spec": {"unschedulable": False}}
-        core_v1().patch_node(node_name, patch)
+        _mutate(core_v1().patch_node, node_name, patch)
         return f"Uncordoned node {node_name}."
     return _safe(_run)
 
@@ -378,11 +613,11 @@ def kubectl_rollout_restart(
             }
         }
         if resource_type == "deployment":
-            apps_v1().patch_namespaced_deployment(resource_name, namespace, patch)
+            _mutate(apps_v1().patch_namespaced_deployment, resource_name, namespace, patch)
         elif resource_type == "statefulset":
-            apps_v1().patch_namespaced_stateful_set(resource_name, namespace, patch)
+            _mutate(apps_v1().patch_namespaced_stateful_set, resource_name, namespace, patch)
         elif resource_type == "daemonset":
-            apps_v1().patch_namespaced_daemon_set(resource_name, namespace, patch)
+            _mutate(apps_v1().patch_namespaced_daemon_set, resource_name, namespace, patch)
         else:
             return f"ERROR: resource_type must be deployment, statefulset, or daemonset"
         return f"Rolling restart triggered for {resource_type}/{resource_name} in {namespace}."
@@ -409,7 +644,7 @@ def kubectl_patch_configmap(
         if not isinstance(data_dict, dict):
             return "ERROR: data_json must be a JSON object (dict)"
         patch = {"data": data_dict}
-        core_v1().patch_namespaced_config_map(configmap_name, namespace, patch)
+        _mutate(core_v1().patch_namespaced_config_map, configmap_name, namespace, patch)
         return f"Patched ConfigMap {configmap_name}/{namespace}: updated keys {list(data_dict.keys())}"
     return _safe(_run)
 
@@ -467,7 +702,7 @@ def kubectl_rollback_deployment(
                 }
             }
         }
-        apps_v1().patch_namespaced_deployment(deployment_name, namespace, patch)
+        _mutate(apps_v1().patch_namespaced_deployment, deployment_name, namespace, patch)
         images = ", ".join(
             f"{c.name}={c.image}" for c in (target_rs.spec.template.spec.containers or [])
         )
@@ -502,24 +737,24 @@ def kubectl_apply_custom_resource(
         body = yaml.safe_load(body_yaml)
         if namespace:
             try:
-                custom_objects().create_namespaced_custom_object(
+                _mutate(custom_objects().create_namespaced_custom_object,
                     group, version, namespace, plural, body
                 )
                 return f"Created {plural}.{group}/{version} '{name}' in {namespace}"
             except ApiException as e:
                 if e.status == 409:
-                    custom_objects().patch_namespaced_custom_object(
+                    _mutate(custom_objects().patch_namespaced_custom_object,
                         group, version, namespace, plural, name, body
                     )
                     return f"Updated {plural}.{group}/{version} '{name}' in {namespace}"
                 raise
         else:
             try:
-                custom_objects().create_cluster_custom_object(group, version, plural, body)
+                _mutate(custom_objects().create_cluster_custom_object, group, version, plural, body)
                 return f"Created cluster-scoped {plural}.{group}/{version} '{name}'"
             except ApiException as e:
                 if e.status == 409:
-                    custom_objects().patch_cluster_custom_object(
+                    _mutate(custom_objects().patch_cluster_custom_object,
                         group, version, plural, name, body
                     )
                     return f"Updated cluster-scoped {plural}.{group}/{version} '{name}'"
@@ -544,23 +779,23 @@ def kubectl_delete_resource(
         rt = resource_type.lower()
         body = k8s_client.V1DeleteOptions()
         if rt == "deployment":
-            apps_v1().delete_namespaced_deployment(resource_name, namespace, body=body)
+            _mutate(apps_v1().delete_namespaced_deployment, resource_name, namespace, body=body)
         elif rt == "statefulset":
-            apps_v1().delete_namespaced_stateful_set(resource_name, namespace, body=body)
+            _mutate(apps_v1().delete_namespaced_stateful_set, resource_name, namespace, body=body)
         elif rt == "daemonset":
-            apps_v1().delete_namespaced_daemon_set(resource_name, namespace, body=body)
+            _mutate(apps_v1().delete_namespaced_daemon_set, resource_name, namespace, body=body)
         elif rt == "service":
-            core_v1().delete_namespaced_service(resource_name, namespace, body=body)
+            _mutate(core_v1().delete_namespaced_service, resource_name, namespace, body=body)
         elif rt == "configmap":
-            core_v1().delete_namespaced_config_map(resource_name, namespace, body=body)
+            _mutate(core_v1().delete_namespaced_config_map, resource_name, namespace, body=body)
         elif rt == "ingress":
-            networking_v1().delete_namespaced_ingress(resource_name, namespace, body=body)
+            _mutate(networking_v1().delete_namespaced_ingress, resource_name, namespace, body=body)
         elif rt == "hpa":
-            autoscaling_v2().delete_namespaced_horizontal_pod_autoscaler(
+            _mutate(autoscaling_v2().delete_namespaced_horizontal_pod_autoscaler,
                 resource_name, namespace, body=body
             )
         elif rt == "replicaset":
-            apps_v1().delete_namespaced_replica_set(resource_name, namespace, body=body)
+            _mutate(apps_v1().delete_namespaced_replica_set, resource_name, namespace, body=body)
         else:
             return (
                 f"ERROR: unsupported resource_type '{resource_type}'. "
@@ -598,11 +833,11 @@ def kubectl_delete_custom_resource(
     """
     def _run():
         if namespace:
-            custom_objects().delete_namespaced_custom_object(
+            _mutate(custom_objects().delete_namespaced_custom_object,
                 group, version, namespace, plural, name
             )
             return f"Deleted {plural}.{group}/{version} '{name}' in {namespace}"
-        custom_objects().delete_cluster_custom_object(group, version, plural, name)
+        _mutate(custom_objects().delete_cluster_custom_object, group, version, plural, name)
         return f"Deleted cluster-scoped {plural}.{group}/{version} '{name}'"
     return _safe(_run)
 
@@ -635,9 +870,9 @@ def kubectl_scale_bulk(targets_json: str) -> str:
             try:
                 patch = {"spec": {"replicas": replicas}}
                 if kind == "statefulset":
-                    apps_v1().patch_namespaced_stateful_set(name, ns, patch)
+                    _mutate(apps_v1().patch_namespaced_stateful_set, name, ns, patch)
                 else:
-                    apps_v1().patch_namespaced_deployment_scale(name, ns, patch)
+                    _mutate(apps_v1().patch_namespaced_deployment_scale, name, ns, patch)
                 results.append(f"✓ {kind}/{name} in {ns} → {replicas} replicas")
             except ApiException as e:
                 results.append(f"✗ {kind}/{name} in {ns}: [{e.status}] {e.reason}")
@@ -714,23 +949,23 @@ def kubectl_delete_resources_bulk(targets_json: str) -> str:
             ns = t.get("namespace", "default")
             try:
                 if rt == "deployment":
-                    apps_v1().delete_namespaced_deployment(name, ns, body=body)
+                    _mutate(apps_v1().delete_namespaced_deployment, name, ns, body=body)
                 elif rt == "statefulset":
-                    apps_v1().delete_namespaced_stateful_set(name, ns, body=body)
+                    _mutate(apps_v1().delete_namespaced_stateful_set, name, ns, body=body)
                 elif rt == "daemonset":
-                    apps_v1().delete_namespaced_daemon_set(name, ns, body=body)
+                    _mutate(apps_v1().delete_namespaced_daemon_set, name, ns, body=body)
                 elif rt == "service":
-                    core_v1().delete_namespaced_service(name, ns, body=body)
+                    _mutate(core_v1().delete_namespaced_service, name, ns, body=body)
                 elif rt == "configmap":
-                    core_v1().delete_namespaced_config_map(name, ns, body=body)
+                    _mutate(core_v1().delete_namespaced_config_map, name, ns, body=body)
                 elif rt == "ingress":
-                    networking_v1().delete_namespaced_ingress(name, ns, body=body)
+                    _mutate(networking_v1().delete_namespaced_ingress, name, ns, body=body)
                 elif rt == "hpa":
-                    autoscaling_v2().delete_namespaced_horizontal_pod_autoscaler(name, ns, body=body)
+                    _mutate(autoscaling_v2().delete_namespaced_horizontal_pod_autoscaler, name, ns, body=body)
                 elif rt == "pvc":
-                    core_v1().delete_namespaced_persistent_volume_claim(name, ns, body=body)
+                    _mutate(core_v1().delete_namespaced_persistent_volume_claim, name, ns, body=body)
                 elif rt == "pod":
-                    core_v1().delete_namespaced_pod(name, ns, body=body)
+                    _mutate(core_v1().delete_namespaced_pod, name, ns, body=body)
                 elif rt == "custom":
                     group = t.get("group", "")
                     version = t.get("version", "")
@@ -741,11 +976,11 @@ def kubectl_delete_resources_bulk(targets_json: str) -> str:
                         )
                         continue
                     if ns:
-                        custom_objects().delete_namespaced_custom_object(
+                        _mutate(custom_objects().delete_namespaced_custom_object,
                             group, version, ns, plural, name
                         )
                     else:
-                        custom_objects().delete_cluster_custom_object(
+                        _mutate(custom_objects().delete_cluster_custom_object,
                             group, version, plural, name
                         )
                     results.append(
@@ -760,3 +995,13 @@ def kubectl_delete_resources_bulk(targets_json: str) -> str:
                 results.append(f"✗ {rt}/{name} in {ns}: [{e.status}] {e.reason}")
         return "\n".join(results) if results else "No targets provided."
     return _safe(_run)
+
+
+@tool
+def kubectl_restore_restart_annotation(deployment_name: str, namespace: str, annotation: str | None) -> str:
+    """Restore a deployment's restart annotation; may trigger a new rollout."""
+    def apply():
+        patch = {"spec": {"template": {"metadata": {"annotations": {_RESTART_ANNOTATION: annotation}}}}}
+        _mutate(apps_v1().patch_namespaced_deployment, deployment_name, namespace, patch)
+        return f"Restored restart annotation on {namespace}/{deployment_name}."
+    return _safe(apply)

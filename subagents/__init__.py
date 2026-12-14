@@ -22,12 +22,20 @@ ALL_SUBAGENTS = [
 
 
 def _gated_write_tools(spec) -> set[str]:
-    """Names covered by a configured approval gate on this subagent."""
-    return {name for name, enabled in (spec.get("interrupt_on") or {}).items() if enabled}
+    """Names covered by an approval gate on this subagent: native or governance middleware."""
+    native = {name for name, enabled in (spec.get("interrupt_on") or {}).items() if enabled}
+    governed = set().union(*(m.gated_tool_names() for m in spec.get("middleware", [])
+                             if hasattr(m, "gated_tool_names")))
+    return native | governed
 
 
 def build_subagents(middleware, *, deep_model=None):
-    """Build fresh specs, including a restricted override for built-in general-purpose."""
+    """Build fresh specs, including a restricted override for built-in general-purpose.
+
+    ``middleware(name)`` returns the stack for one subagent. When it includes a
+    governance gate, that gate replaces the native ``interrupt_on`` so a write
+    is never interrupted twice.
+    """
     from llm import get_subagent_model
     from memory_store import SKILL_SOURCE
     from schemas import AuditFindings
@@ -59,7 +67,9 @@ def build_subagents(middleware, *, deep_model=None):
 
     for spec in specs:
         name = spec["name"]
-        common = {**spec, "skills": [SKILL_SOURCE], "middleware": middleware()}
+        common = {**spec, "skills": [SKILL_SOURCE], "middleware": middleware(name)}
+        if any(hasattr(m, "gated_tool_names") for m in common["middleware"]):
+            common["interrupt_on"] = {}
         registered_writes = {tool.name for tool in common["tools"] if tool.name in ALL_WRITE_TOOL_NAMES}
         if registered_writes and (name != "change-executor" or registered_writes - _gated_write_tools(common)):
             raise ValueError(f"Unsafe write tool wiring for {name}: {registered_writes}")

@@ -1,8 +1,7 @@
 # Deploy everything in order:
 #   kubectl apply -k k8s/
 #
-# Write access is granted cluster-wide via ClusterRole + ClusterRoleBinding.
-# All writes are still gated by HITL (human approval) inside the agent.
+# Base deployment is read-only. See docs/governance-autonomy.md to opt into writes.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
@@ -10,7 +9,5 @@ resources:
   - serviceaccount.yaml
   - clusterrole.yaml
   - clusterrolebinding.yaml
-  - role-writer.yaml
-  - rolebinding-writer.yaml
   - deployment.yaml
   - service.yaml
