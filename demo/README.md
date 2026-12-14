@@ -21,7 +21,7 @@ make demo-down   # delete the cluster
 ```
 
 `make demo-run DEMO_ARGS=--auto` runs without prompts and answers the first
-approval with reject and the second with approve. A full run takes 3 to 5
+approval with reject and the second with approve. A full run takes several
 minutes, most of it model time.
 
 ## What it shows
