@@ -1,0 +1,68 @@
+{
+  "audit": [
+    {
+      "kind": "Deployment",
+      "missing_probes": true,
+      "name": "workload",
+      "namespace": "e2e-reliability",
+      "replicas": 1
+    },
+    {
+      "kind": "Pod",
+      "latest_image": false,
+      "name": "workload-7fdc967864-xjcsz",
+      "namespace": "e2e-reliability",
+      "privileged": false
+    }
+  ],
+  "collected": {
+    "deployments": [
+      {
+        "available": 1,
+        "desired": 1,
+        "name": "workload",
+        "namespace": "e2e-reliability",
+        "ready": 1
+      }
+    ],
+    "errors": [],
+    "events": [],
+    "hpas": [],
+    "node_metrics": [],
+    "nodes": [],
+    "pod_metrics": {},
+    "pods": [
+      {
+        "age": "0m",
+        "last_exit_code": null,
+        "last_termination": null,
+        "last_termination_min_ago": null,
+        "name": "workload-7fdc967864-xjcsz",
+        "namespace": "e2e-reliability",
+        "ready": true,
+        "restarts": 0,
+        "status": "Running"
+      }
+    ],
+    "pvc_usage": {},
+    "unhealthy_pods": []
+  },
+  "namespace": "e2e-reliability",
+  "raw_pods": [
+    {
+      "ago": 2,
+      "containers": [
+        {
+          "last_term": null,
+          "ready": true,
+          "restarts": 0,
+          "term": null,
+          "waiting": null
+        }
+      ],
+      "name": "workload-7fdc967864-xjcsz",
+      "phase": "Running"
+    }
+  ],
+  "version": 1
+}

@@ -1,0 +1,44 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: workload
+spec:
+  replicas: 2
+  selector:
+    matchLabels: &id001
+      app: workload
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 1
+      containers:
+      - name: workload
+        image: docker.io/library/python:3.12-alpine
+        command:
+        - python
+        - -m
+        - http.server
+        - '8000'
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 8000
+          periodSeconds: 2
+        livenessProbe:
+          httpGet:
+            path: /
+            port: 8000
+          periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: workload
+spec:
+  selector:
+    app: workload
+  ports:
+  - port: 80
+    targetPort: 8000

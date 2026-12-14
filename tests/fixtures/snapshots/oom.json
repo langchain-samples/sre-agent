@@ -1,0 +1,69 @@
+{
+  "audit": [
+    {
+      "kind": "Pod",
+      "latest_image": false,
+      "name": "workload",
+      "namespace": "e2e-oom",
+      "privileged": false
+    }
+  ],
+  "collected": {
+    "deployments": [],
+    "errors": [],
+    "events": [],
+    "hpas": [],
+    "node_metrics": [],
+    "nodes": [],
+    "pod_metrics": {},
+    "pods": [
+      {
+        "age": "0m",
+        "last_exit_code": 137,
+        "last_termination": "OOMKilled",
+        "last_termination_min_ago": 0,
+        "name": "workload",
+        "namespace": "e2e-oom",
+        "ready": false,
+        "restarts": 0,
+        "status": "NotReady"
+      }
+    ],
+    "pvc_usage": {},
+    "unhealthy_pods": [
+      {
+        "age": "0m",
+        "last_exit_code": 137,
+        "last_termination": "OOMKilled",
+        "last_termination_min_ago": 0,
+        "name": "workload",
+        "namespace": "e2e-oom",
+        "ready": false,
+        "restarts": 0,
+        "status": "NotReady"
+      }
+    ]
+  },
+  "namespace": "e2e-oom",
+  "raw_pods": [
+    {
+      "ago": 2,
+      "containers": [
+        {
+          "last_term": null,
+          "ready": false,
+          "restarts": 0,
+          "term": {
+            "ago": 1,
+            "exit_code": 137,
+            "reason": "OOMKilled"
+          },
+          "waiting": null
+        }
+      ],
+      "name": "workload",
+      "phase": "Running"
+    }
+  ],
+  "version": 1
+}

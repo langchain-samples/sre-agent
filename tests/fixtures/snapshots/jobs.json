@@ -1,0 +1,90 @@
+{
+  "audit": [
+    {
+      "kind": "CronJob",
+      "name": "workload",
+      "namespace": "e2e-jobs",
+      "terminal": "Failed"
+    },
+    {
+      "kind": "Job",
+      "name": "workload-00000001",
+      "namespace": "e2e-jobs",
+      "terminal": "Failed"
+    },
+    {
+      "kind": "Pod",
+      "latest_image": false,
+      "name": "workload-00000001-4pmnf",
+      "namespace": "e2e-jobs",
+      "privileged": false
+    }
+  ],
+  "collected": {
+    "deployments": [],
+    "errors": [],
+    "events": [
+      {
+        "age_min": 0,
+        "count": 1,
+        "message": "",
+        "namespace": "e2e-jobs",
+        "object": "Job/workload-00000001",
+        "reason": "BackoffLimitExceeded"
+      }
+    ],
+    "hpas": [],
+    "node_metrics": [],
+    "nodes": [],
+    "pod_metrics": {},
+    "pods": [
+      {
+        "age": "0m",
+        "last_exit_code": 1,
+        "last_termination": "Error",
+        "last_termination_min_ago": 0,
+        "name": "workload-00000001-4pmnf",
+        "namespace": "e2e-jobs",
+        "ready": false,
+        "restarts": 0,
+        "status": "Failed"
+      }
+    ],
+    "pvc_usage": {},
+    "unhealthy_pods": [
+      {
+        "age": "0m",
+        "last_exit_code": 1,
+        "last_termination": "Error",
+        "last_termination_min_ago": 0,
+        "name": "workload-00000001-4pmnf",
+        "namespace": "e2e-jobs",
+        "ready": false,
+        "restarts": 0,
+        "status": "Failed"
+      }
+    ]
+  },
+  "namespace": "e2e-jobs",
+  "raw_pods": [
+    {
+      "ago": 3,
+      "containers": [
+        {
+          "last_term": null,
+          "ready": false,
+          "restarts": 0,
+          "term": {
+            "ago": 3,
+            "exit_code": 1,
+            "reason": "Error"
+          },
+          "waiting": null
+        }
+      ],
+      "name": "workload-00000001-4pmnf",
+      "phase": "Failed"
+    }
+  ],
+  "version": 1
+}

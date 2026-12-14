@@ -15,6 +15,17 @@ def _safe(fn):
         return f"ERROR: {traceback.format_exc(limit=3)}"
 
 
+def audit_containers(pod_spec):
+    return (pod_spec.containers or []) + (pod_spec.init_containers or [])
+
+
+def uses_latest_image(image: str) -> bool:
+    # A digest pins the image even if a tag is present.
+    return bool(image and "@" not in image and (
+        ":" not in image.rsplit("/", 1)[-1] or image.endswith(":latest")
+    ))
+
+
 @tool
 def kubectl_get_rbac_summary() -> str:
     """
@@ -106,7 +117,7 @@ def kubectl_audit_pod_security(namespace: str = "default") -> str:
                 pod_issues.append("hostIPC=true")
 
             # Container-level flags
-            for c in (spec.containers or []) + (spec.init_containers or []):
+            for c in audit_containers(spec):
                 sc = c.security_context
                 if sc is None:
                     pod_issues.append(f"container '{c.name}': no securityContext")
@@ -199,11 +210,9 @@ def kubectl_audit_image_tags(namespace: str = "default") -> str:
         for p in pods:
             ns = p.metadata.namespace
             name = p.metadata.name
-            for c in (p.spec.containers or []) + (p.spec.init_containers or []):
+            for c in audit_containers(p.spec):
                 image = c.image or ""
-                # Detect :latest or no tag
-                img_name = image.split("@")[0]  # strip digest
-                if ":" not in img_name.split("/")[-1] or img_name.endswith(":latest"):
+                if uses_latest_image(image):
                     latest_tags.append(f"  {ns}/{name}  container='{c.name}'  image={image}")
                 # Detect non-standard registry
                 parts = image.split("/")

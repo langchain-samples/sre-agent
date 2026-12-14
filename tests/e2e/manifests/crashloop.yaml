@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: workload
+  labels:
+    app: workload
+spec:
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 1
+  containers:
+  - name: workload
+    image: docker.io/library/python:3.12-alpine
+    command:
+    - python
+    - -c
+    - raise SystemExit(42)

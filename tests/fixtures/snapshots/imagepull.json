@@ -1,0 +1,90 @@
+{
+  "audit": [
+    {
+      "kind": "Pod",
+      "latest_image": false,
+      "name": "workload",
+      "namespace": "e2e-imagepull",
+      "privileged": false
+    }
+  ],
+  "collected": {
+    "deployments": [],
+    "errors": [],
+    "events": [
+      {
+        "age_min": 0,
+        "count": 2,
+        "message": "",
+        "namespace": "e2e-imagepull",
+        "object": "Pod/workload",
+        "reason": "Failed"
+      },
+      {
+        "age_min": 0,
+        "count": 2,
+        "message": "",
+        "namespace": "e2e-imagepull",
+        "object": "Pod/workload",
+        "reason": "Failed"
+      },
+      {
+        "age_min": 0,
+        "count": 1,
+        "message": "",
+        "namespace": "e2e-imagepull",
+        "object": "Pod/workload",
+        "reason": "Failed"
+      }
+    ],
+    "hpas": [],
+    "node_metrics": [],
+    "nodes": [],
+    "pod_metrics": {},
+    "pods": [
+      {
+        "age": "0m",
+        "last_exit_code": null,
+        "last_termination": null,
+        "last_termination_min_ago": null,
+        "name": "workload",
+        "namespace": "e2e-imagepull",
+        "ready": false,
+        "restarts": 0,
+        "status": "ImagePullBackOff"
+      }
+    ],
+    "pvc_usage": {},
+    "unhealthy_pods": [
+      {
+        "age": "0m",
+        "last_exit_code": null,
+        "last_termination": null,
+        "last_termination_min_ago": null,
+        "name": "workload",
+        "namespace": "e2e-imagepull",
+        "ready": false,
+        "restarts": 0,
+        "status": "ImagePullBackOff"
+      }
+    ]
+  },
+  "namespace": "e2e-imagepull",
+  "raw_pods": [
+    {
+      "ago": 14,
+      "containers": [
+        {
+          "last_term": null,
+          "ready": false,
+          "restarts": 0,
+          "term": null,
+          "waiting": "ImagePullBackOff"
+        }
+      ],
+      "name": "workload",
+      "phase": "Pending"
+    }
+  ],
+  "version": 1
+}
