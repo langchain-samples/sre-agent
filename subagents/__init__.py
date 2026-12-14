@@ -21,6 +21,11 @@ ALL_SUBAGENTS = [
 ]
 
 
+def _gated_write_tools(spec) -> set[str]:
+    """Names covered by a configured approval gate on this subagent."""
+    return {name for name, enabled in (spec.get("interrupt_on") or {}).items() if enabled}
+
+
 def build_subagents(middleware, *, deep_model=None):
     """Build fresh specs, including a restricted override for built-in general-purpose."""
     from llm import get_subagent_model
@@ -54,11 +59,10 @@ def build_subagents(middleware, *, deep_model=None):
 
     for spec in specs:
         name = spec["name"]
-        registered_writes = {tool.name for tool in spec["tools"] if tool.name in WRITE_TOOL_NAMES}
-        interrupts = spec.get("interrupt_on", {})
-        if registered_writes and (name != "change-executor" or any(not interrupts.get(t) for t in registered_writes)):
-            raise ValueError(f"Unsafe write tool wiring for {name}: {registered_writes}")
         common = {**spec, "skills": [SKILL_SOURCE], "middleware": middleware()}
+        registered_writes = {tool.name for tool in common["tools"] if tool.name in WRITE_TOOL_NAMES}
+        if registered_writes and (name != "change-executor" or registered_writes - _gated_write_tools(common)):
+            raise ValueError(f"Unsafe write tool wiring for {name}: {registered_writes}")
         if name == "change-executor":
             yield common
         else:

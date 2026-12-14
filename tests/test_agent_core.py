@@ -113,7 +113,7 @@ def test_write_tools_only_reachable_in_change_executor_with_interrupt(monkeypatc
     for spec in specs:
         writable = {t.name for t in spec["tools"]} & WRITE_TOOL_NAMES.keys()
         if spec["name"] == "change-executor":
-            assert writable == spec["interrupt_on"].keys()
+            assert writable <= subagents._gated_write_tools(spec)
             assert "kubectl_patch_configmap" in writable
         else:
             assert not writable
