@@ -167,3 +167,20 @@ DEFERRED_READ_TOOL_NAMES = {tool.name for tool in [
     kubectl_get_limit_ranges,
     kubectl_audit_selector_mismatch,
 ]}
+
+# Optional enterprise integrations. Incident writes are deliberately separate.
+from integrations.incidents import (  # noqa: E402
+    INCIDENT_INTERRUPT_ON,
+    INCIDENT_WRITE_TOOLS,
+    INTEGRATION_PROMPT_NOTES,
+    draft_postmortem,
+)
+from .change_tracking import what_changed  # noqa: E402
+from .forecast import check_certificate_expiry  # noqa: E402
+from .observability import prom_query, slo_burn_rate  # noqa: E402
+
+READ_TOOLS += [what_changed, prom_query, slo_burn_rate, check_certificate_expiry, draft_postmortem]
+
+# Every tool that changes state in the cluster or an external system. Only the
+# change-executor may hold these, and each must be behind an approval gate.
+ALL_WRITE_TOOL_NAMES = {*WRITE_TOOL_NAMES, *(tool.name for tool in INCIDENT_WRITE_TOOLS)}

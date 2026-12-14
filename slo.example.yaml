@@ -1,0 +1,9 @@
+# 30-day availability SLO. Supply a single error/total ratio in [0, 1];
+# do not turn no traffic (0/0) into zero errors.
+services:
+  storefront:
+    namespace: shop
+    objective: 0.999
+    error_ratio_query: >-
+      sum(rate(http_requests_total{namespace="shop",service="storefront",status=~"5.."}[{window}]))
+      / sum(rate(http_requests_total{namespace="shop",service="storefront"}[{window}]))

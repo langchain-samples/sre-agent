@@ -25,6 +25,8 @@ from tools import (
     kubectl_rollout_restart,
     kubectl_resize_pvc,
     kubectl_rollback_deployment,
+    INCIDENT_INTERRUPT_ON,
+    INCIDENT_WRITE_TOOLS,
 )
 
 # Deliberate allowlist. Derive the interrupt mapping from the list actually wired.
@@ -35,7 +37,11 @@ CHANGE_WRITE_TOOLS = [
     kubectl_cordon_node, kubectl_uncordon_node, kubectl_rollout_restart,
     kubectl_resize_pvc, kubectl_rollback_deployment,
 ]
-CHANGE_EXECUTOR_INTERRUPT_ON = {tool.name: True for tool in CHANGE_WRITE_TOOLS}
+CHANGE_EXECUTOR_INTERRUPT_ON = {
+    **{tool.name: True for tool in CHANGE_WRITE_TOOLS},
+    # Incident declaration may page responders: approve/reject only, never edit.
+    **INCIDENT_INTERRUPT_ON,
+}
 
 change_executor_subagent = {
     "name": "change-executor",
@@ -62,6 +68,7 @@ change_executor_subagent = {
         kubectl_get_configmap,
         kubectl_get_crds,
         *CHANGE_WRITE_TOOLS,
+        *INCIDENT_WRITE_TOOLS,
     ],
     "interrupt_on": CHANGE_EXECUTOR_INTERRUPT_ON,
 }
