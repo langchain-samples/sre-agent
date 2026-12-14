@@ -84,8 +84,10 @@ def _oidc_identity(token: str) -> str | None:
     if header.get("alg") not in algorithms or not isinstance(header.get("kid"), str):
         return None
     key = _jwks_client(issuer, os.getenv("OIDC_JWKS_URL", "")).get_signing_key(header["kid"])
+    if key.algorithm_name != header["alg"]:
+        return None
     claims = jwt.decode(
-        token, key.key, algorithms=[key.algorithm_name], issuer=issuer, audience=audience,
+        token, key.key, algorithms=[header["alg"]], issuer=issuer, audience=audience,
         options={"require": ["exp", "iss", "aud", "sub"]},
     )
     return f"oidc:{claims['sub']}" if claims["sub"] else None
