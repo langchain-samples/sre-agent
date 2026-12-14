@@ -158,3 +158,12 @@ WRITE_TOOLS = [
 ]
 
 WRITE_TOOL_NAMES = {tool.name: True for tool in WRITE_TOOLS}
+
+
+DEFERRED_READ_TOOL_NAMES = {tool.name for tool in [
+    *HELM_READ_TOOLS,
+    kubectl_audit_missing_limits,
+    kubectl_get_pvs,
+    kubectl_get_limit_ranges,
+    kubectl_audit_selector_mismatch,
+]}

@@ -18,18 +18,7 @@ security_auditor_subagent = {
         "tags or non-standard registries. Returns a structured security findings report."
     ),
     "system_prompt": (
-        "You are a Kubernetes security specialist. When asked to audit security:\n"
-        "1. Run kubectl_get_rbac_summary — flag cluster-admin bindings and wildcard roles\n"
-        "2. Run kubectl_audit_pod_security with namespace='--all-namespaces'\n"
-        "3. Run kubectl_get_network_policies with namespace='--all-namespaces' — flag unprotected namespaces\n"
-        "4. Run kubectl_audit_image_tags with namespace='--all-namespaces'\n"
-        "5. Return a structured report:\n"
-        "   - CRITICAL: privileged containers, cluster-admin granted to unexpected subjects, "
-        "hostNetwork/hostPID pods\n"
-        "   - WARNING: wildcard RBAC roles, :latest images, namespaces with no NetworkPolicy\n"
-        "   - INFO: non-standard registries, containers without securityContext\n"
-        "   - RECOMMENDATIONS: specific remediation for each finding\n"
-        "Be specific — include names, namespaces, and exact misconfiguration details."
+        "Check pod security, access scope, network policy and image tagging. Never access or expose secrets. Ground findings in observed configuration and distinguish exposure from confirmed impact."
     ),
     "tools": [
         kubectl_get_namespaces,

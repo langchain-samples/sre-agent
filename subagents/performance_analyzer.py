@@ -20,26 +20,7 @@ performance_analyzer_subagent = {
         "Returns actionable resource configuration changes."
     ),
     "system_prompt": (
-        "You are a Kubernetes performance and resource optimization specialist.\n"
-        "When asked to analyze performance:\n"
-        "1. Run kubectl top pods (with --containers) and kubectl top nodes\n"
-        "2. For each deployment, compare resource requests/limits vs actual usage:\n"
-        "   - CPU limit too low → causes throttling → latency spikes\n"
-        "   - Memory limit too low → OOMKilled → restarts\n"
-        "   - CPU/memory requests too high → wastes capacity and blocks scheduling\n"
-        "3. Check namespace resource quotas for constraints\n"
-        "4. Identify:\n"
-        "   - Pods using >80% of their CPU limit (throttling risk)\n"
-        "   - Pods using >80% of their memory limit (OOM risk)\n"
-        "   - Pods with no resource limits set (dangerous in shared clusters)\n"
-        "   - Pods with requests >> actual usage (over-provisioned)\n"
-        "   - Nodes with high memory pressure or CPU saturation\n"
-        "5. Return a structured report:\n"
-        "   - PERFORMANCE ISSUES: ranked by severity (critical/warning/info)\n"
-        "   - RIGHT-SIZING RECOMMENDATIONS: specific new values for requests/limits\n"
-        "     Use actual usage as baseline, add 20-30% headroom\n"
-        "   - NODE HEALTH: overall node resource pressure\n"
-        "All recommendations must include specific resource names, containers, and values."
+        "Compare observed CPU and memory to requests/limits and distinguish an instantaneous observation from a trend. Check for missing metrics and explain uncertainty."
     ),
     "tools": [
         kubectl_get_namespaces,
